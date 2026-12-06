@@ -1,6 +1,10 @@
 package comx
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Mimic890/yomibako/internal/source"
+)
 
 func TestNormalizeSlug(t *testing.T) {
 	cases := map[string]string{
@@ -38,5 +42,23 @@ func TestIsChallenge(t *testing.T) {
 	}
 	if isChallenge([]byte(`<html><script>window.__DATA__ = {"news_id":1}</script></html>`)) {
 		t.Error("a real page was taken for a challenge")
+	}
+}
+
+// The site lists chapters newest first, which used to leave every volume backwards.
+func TestSortChapters(t *testing.T) {
+	chapters := []source.Chapter{
+		{Volume: "2", Number: "11", Index: 11},
+		{Volume: "1", Number: "8.5", Index: 8.5},
+		{Volume: "1", Number: "8", Index: 8},
+		{Volume: "1", Number: "7", Index: 7},
+	}
+	sortChapters(chapters)
+
+	want := []string{"7", "8", "8.5", "11"}
+	for i, number := range want {
+		if chapters[i].Number != number {
+			t.Fatalf("chapter %d = %q, want %q", i, chapters[i].Number, number)
+		}
 	}
 }

@@ -48,6 +48,12 @@ func GroupVolumes(chapters []source.Chapter) []Volume {
 		out = append(out, *byLabel[label])
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Number < out[j].Number })
+	// A source is supposed to hand chapters over in reading order, but not all of them do: com-x
+	// lists them newest first. Sorting inside the group keeps a volume readable either way.
+	for i := range out {
+		chapters := out[i].Chapters
+		sort.SliceStable(chapters, func(a, b int) bool { return chapters[a].Index < chapters[b].Index })
+	}
 	return out
 }
 

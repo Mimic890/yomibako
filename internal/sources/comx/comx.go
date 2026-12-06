@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -139,7 +140,33 @@ func (s *Source) Chapters(ctx context.Context, slug string) ([]source.Chapter, e
 			Ref:          strconv.Itoa(entry.ID),
 		})
 	}
+	sortChapters(chapters)
 	return chapters, nil
+}
+
+// sortChapters puts the chapters in reading order. The page lists them newest first, so the order
+// the site gives is the reverse of the order a volume is read in, and every volume came out with
+// its chapters backwards.
+func sortChapters(chapters []source.Chapter) {
+	sort.SliceStable(chapters, func(i, j int) bool {
+		if left, right := sortNumber(chapters[i].Volume), sortNumber(chapters[j].Volume); left != right {
+			return left < right
+		}
+		if left, right := sortNumber(chapters[i].Number), sortNumber(chapters[j].Number); left != right {
+			return left < right
+		}
+		return chapters[i].Index < chapters[j].Index
+	})
+}
+
+// sortNumber reads a volume or chapter label as a number. A label that is not a number sorts first
+// and keeps its place through the stable sort.
+func sortNumber(value string) float64 {
+	parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	if err != nil {
+		return 0
+	}
+	return parsed
 }
 
 // Pages implements source.MangaSource: the reader page carries the image list for its chapter.

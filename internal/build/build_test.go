@@ -68,3 +68,23 @@ func TestVariants(t *testing.T) {
 		t.Fatalf("Variants = %d, want 5", got)
 	}
 }
+
+// A source that lists chapters newest first must not leave a volume backwards.
+func TestGroupVolumesSortsChapters(t *testing.T) {
+	chapters := []source.Chapter{
+		chapter("1", "8.5", 8.5),
+		chapter("1", "8", 8),
+		chapter("1", "7", 7),
+	}
+
+	volumes := GroupVolumes(chapters)
+	if len(volumes) != 1 {
+		t.Fatalf("expected 1 volume, got %d", len(volumes))
+	}
+	want := []string{"7", "8", "8.5"}
+	for i, number := range want {
+		if got := volumes[0].Chapters[i].Number; got != number {
+			t.Fatalf("chapter %d = %q, want %q", i, got, number)
+		}
+	}
+}
