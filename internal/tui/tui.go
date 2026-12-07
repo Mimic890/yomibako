@@ -56,6 +56,9 @@ const (
 	screenCookies
 	screenCookieInput
 	screenInfo
+	screenAdded
+	screenLayout
+	screenFormat
 )
 
 type menuItem struct {
@@ -64,7 +67,8 @@ type menuItem struct {
 }
 
 var menu = []menuItem{
-	{"Скачать по ссылке", "вставь ссылку на тайтл и выбери тома"},
+	{"Добавить тайтл", "карточка и запись в state.json, без скачивания"},
+	{"Скачать тайтл", "выбрать тома, раскладку и формат"},
 	{"Мои тайтлы", "что уже скачано и куда"},
 	{"Проверить новые главы", "спросить сайты по записям в state.json"},
 	{"Куки", "любые файлы в cookies/: строка Cookie или экспорт"},
@@ -97,6 +101,10 @@ type downloadMsg struct {
 	dur     time.Duration
 }
 type checkMsg struct{ reports []check.Report }
+type addedMsg struct {
+	info app.Info
+	err  error
+}
 type cookieSavedMsg struct {
 	name  string
 	count int
@@ -124,6 +132,15 @@ type Model struct {
 	volumes []build.Volume
 	chosen  map[string]bool
 	pick    int
+
+	flow       string
+	added      app.Info
+	layouts    []string
+	layoutPick int
+	formats    []string
+	formatPick int
+	layout     string
+	format     string
 
 	chapters     int
 	allChapters  int
@@ -190,6 +207,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pick = 0
 		m.screen = screenVolumes
 		return m, nil
+	case addedMsg:
+		m.busy = false
+		m.status = ""
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.added = msg.info
+		m.screen = screenAdded
+		return m, nil
 	case progressMsg:
 		m.currentLabel = msg.label
 		m.chapters = msg.chapters
@@ -246,13 +273,17 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyInput(key, "cookie")
 	case screenVolumes:
 		return m.keyVolumes(key)
+	case screenLayout:
+		return m.keyLayout(key)
+	case screenFormat:
+		return m.keyFormat(key)
 	case screenProgress:
 		if key.String() == "esc" && m.cancel != nil {
 			m.cancel()
 			m.status = "останавливаю после текущей главы"
 		}
 		return m, nil
-	case screenDone, screenTitles, screenCheck, screenInfo:
+	case screenDone, screenTitles, screenCheck, screenInfo, screenAdded:
 		if key.String() == "esc" || key.String() == "q" || key.String() == "enter" {
 			m.err = nil
 			m.screen = screenMenu
@@ -288,23 +319,32 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 	m.status = ""
 	switch index {
 	case 0:
+		m.flow = "add"
 		m.input.SetValue("")
+		m.input.Placeholder = "https://ranobelib.me/ru/book/..."
 		m.input.Focus()
 		m.screen = screenURL
 		return m, textinput.Blink
 	case 1:
+		m.flow = "get"
+		m.input.SetValue("")
+		m.input.Placeholder = "ссылка или имя из state.json"
+		m.input.Focus()
+		m.screen = screenURL
+		return m, textinput.Blink
+	case 2:
 		m.screen = screenTitles
 		return m, nil
-	case 2:
+	case 3:
 		m.busy = true
 		m.screen = screenCheck
 		return m, m.startCheck()
-	case 3:
+	case 4:
 		m.cookies = m.app.Cookies()
 		m.screen = screenCookies
 		m.cursor = 0
 		return m, nil
-	case 4:
+	case 5:
 		m.screen = screenInfo
 		return m, nil
 	default:
@@ -331,6 +371,9 @@ func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
 			m.link = value
 			m.busy = true
 			m.status = "читаю тайтл..."
+			if m.flow == "add" {
+				return m, m.addTitle(value)
+			}
 			return m, m.loadVolumes(value)
 		}
 		m.busy = true
@@ -397,11 +440,66 @@ func (m *Model) keyVolumes(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.status = "ничего не выбрано: пробел отмечает том, a - все"
 			return m, nil
 		}
+		m.layouts = app.LayoutsFor(m.src.Kind())
+		m.layoutPick = 0
+		m.screen = screenLayout
+		m.status = fmt.Sprintf("выбрано томов: %d", len(selected))
+		return m, nil
+	}
+	return m, nil
+}
+
+// keyLayout picks how the title is split into files.
+func (m *Model) keyLayout(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.screen = screenVolumes
+		m.status = ""
+	case "up", "k":
+		if m.layoutPick > 0 {
+			m.layoutPick--
+		}
+	case "down", "j":
+		if m.layoutPick < len(m.layouts)-1 {
+			m.layoutPick++
+		}
+	case "enter":
+		m.layout = m.layouts[m.layoutPick]
+		m.formats = build.Formats(m.src.Kind())
+		m.formatPick = 0
+		m.screen = screenFormat
+		m.status = ""
+	}
+	return m, nil
+}
+
+// keyFormat picks the file format and starts the download.
+func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.screen = screenLayout
+	case "up", "k":
+		if m.formatPick > 0 {
+			m.formatPick--
+		}
+	case "down", "j":
+		if m.formatPick < len(m.formats)-1 {
+			m.formatPick++
+		}
+	case "enter":
+		m.format = m.formats[m.formatPick]
+		selected := make([]string, 0, len(m.chosen))
+		for _, volume := range m.volumes {
+			if m.chosen[volume.Label] {
+				selected = append(selected, volume.Label)
+			}
+		}
 		m.busy = true
 		m.results = nil
+		m.status = ""
 		m.volumeDone, m.volumeTotal = 0, len(selected)
 		m.screen = screenProgress
-		return m, m.startDownload(selected)
+		return m, m.startDownload(selected, m.layout, m.format)
 	}
 	return m, nil
 }
@@ -464,20 +562,26 @@ func (m *Model) loadVolumes(link string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		src, title, volumes, err := a.Plan(ctx, link)
+		src, title, volumes, err := a.PlanFor(ctx, link)
 		return volumesMsg{src: src, title: title, volumes: volumes, err: err}
 	}
 }
 
-func (m *Model) startDownload(labels []string) tea.Cmd {
+// addTitle records the title card in state.json without downloading anything.
+func (m *Model) addTitle(link string) tea.Cmd {
+	a := m.app
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		info, err := a.Add(ctx, link)
+		return addedMsg{info: info, err: err}
+	}
+}
+
+// startDownload builds the selected volumes with the layout and the format the user picked.
+func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
 	a := m.app
 	link := m.link
-	layout := ""
-	format := ""
-	if m.title.Title != "" {
-		layout = app.DefaultLayout(m.src.Kind())
-		format = app.DefaultFormat(m.src.Kind())
-	}
 
 	channel := make(chan tea.Msg, 512)
 	m.channel = channel
@@ -570,6 +674,12 @@ func (m *Model) View() string {
 		body = m.viewCookieInput()
 	case screenInfo:
 		body = m.viewInfo()
+	case screenAdded:
+		body = m.viewAdded()
+	case screenLayout:
+		body = m.viewLayout()
+	case screenFormat:
+		body = m.viewFormat()
 	}
 
 	if m.err != nil {
@@ -725,6 +835,71 @@ func (m *Model) viewCheck() string {
 	}
 	out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("проверено: %d, с новым: %d", len(m.reports), news)))
 	out.WriteString("\n" + styleHelp.Render("esc в меню · скачать новый том: add --all"))
+	return out.String()
+}
+
+func (m *Model) viewAdded() string {
+	info := m.added
+	var out strings.Builder
+	out.WriteString(styleAccent.Render(info.Title.Title) + "\n")
+	if len(info.Title.Authors) > 0 {
+		out.WriteString(styleMuted.Render("автор: "+strings.Join(info.Title.Authors, ", ")) + "\n")
+	}
+	line := m.app.Registry.Label(info.SourceName) + " · " + string(info.Kind)
+	if info.Title.Status != "" {
+		line += " · " + info.Title.Status
+	}
+	out.WriteString(styleMuted.Render(line) + "\n\n")
+
+	chapters := 0
+	for _, volume := range info.Volumes {
+		chapters += len(volume.Chapters)
+	}
+	out.WriteString(fmt.Sprintf("томов: %d, глав: %d\n\n", len(info.Volumes), chapters))
+	for i, volume := range info.Volumes {
+		if i == 8 {
+			out.WriteString(styleMuted.Render(fmt.Sprintf("… и ещё %d томов", len(info.Volumes)-i)) + "\n")
+			break
+		}
+		out.WriteString(fmt.Sprintf("  %-10s %d глав\n", build.VolumeTitle(volume.Label), len(volume.Chapters)))
+	}
+	if info.Known > 0 {
+		out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("в state.json уже записано файлов: %d", info.Known)))
+	}
+	out.WriteString("\n\n" + styleOK.Render("записано в state.json") + "\n")
+	out.WriteString(styleHelp.Render("скачать: меню «Скачать тайтл» или yomibako get <имя>") + "\n")
+	out.WriteString(styleHelp.Render("enter в меню"))
+	return out.String()
+}
+
+func (m *Model) viewLayout() string {
+	var out strings.Builder
+	out.WriteString(styleAccent.Render(m.title.Title) + "\n\n")
+	out.WriteString("как сохранять?\n\n")
+	for i, layout := range m.layouts {
+		line := "  " + build.LayoutTitle(layout)
+		if i == m.layoutPick {
+			line = stylePick.Render(" " + build.LayoutTitle(layout) + " ")
+			line = styleAccent.Render("▸ ") + line
+		}
+		out.WriteString(line + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("enter дальше · esc к томам"))
+	return out.String()
+}
+
+func (m *Model) viewFormat() string {
+	var out strings.Builder
+	out.WriteString(styleAccent.Render(m.title.Title) + styleMuted.Render(" · "+build.LayoutTitle(m.layout)) + "\n\n")
+	out.WriteString("в каком формате?\n\n")
+	for i, format := range m.formats {
+		line := "  " + build.FormatTitle(format)
+		if i == m.formatPick {
+			line = styleAccent.Render("▸ ") + stylePick.Render(" "+build.FormatTitle(format)+" ")
+		}
+		out.WriteString(line + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("enter скачать · esc к раскладке"))
 	return out.String()
 }
 

@@ -24,7 +24,10 @@ type Options struct {
 	// Layout is how the title is split into files: single, volumes or chapters.
 	Layout string
 	// Format is the file format to write: epub or cbz.
-	Format        string
+	Format string
+	// Units, when set, are exactly the files to build: the caller has already expanded the layout
+	// and dropped what is on disk.
+	Units         []build.Volume
 	OutDir        string
 	IncludeImages bool
 	Progress      func(format string, args ...any)
@@ -36,7 +39,9 @@ type Options struct {
 
 // Result is one written file.
 type Result struct {
-	Label    string
+	Label string
+	// Parent is the volume label a chapter file belongs to, empty for volume files.
+	Parent   string
 	Number   int
 	Chapters int
 	Pages    int
@@ -46,9 +51,9 @@ type Result struct {
 	Duration time.Duration
 }
 
-// Units turns the selected volumes into the units that become files: the layout decides whether a
-// volume, a chapter or the whole title is one file.
-func Units(opts Options) []build.Volume {
+// Expand turns the selected volumes into the units that become files: the layout decides whether a
+// volume, a chapter or the whole title is one file, and where that file goes.
+func Expand(opts Options) []build.Volume {
 	switch opts.Layout {
 	case build.LayoutSingle:
 		all := make([]source.Chapter, 0, 256)
@@ -56,13 +61,15 @@ func Units(opts Options) []build.Volume {
 			all = append(all, volume.Chapters...)
 		}
 		return []build.Volume{{Label: "single", Display: opts.Title.Title, Chapters: all}}
-	case build.LayoutChapters:
+	case build.LayoutChapters, build.LayoutVolumeChapters:
 		units := make([]build.Volume, 0, 128)
 		for _, volume := range opts.Volumes {
 			for _, chapter := range volume.Chapters {
 				units = append(units, build.Volume{
 					Label:    chapter.DisplayTitle,
 					Display:  chapter.DisplayTitle,
+					Parent:   volume.Label,
+					Number:   volume.Number,
 					Chapters: []source.Chapter{chapter},
 				})
 			}
@@ -71,6 +78,15 @@ func Units(opts Options) []build.Volume {
 	default:
 		return opts.Volumes
 	}
+}
+
+// unitsOf is what is actually built: the caller's units when it filtered them, or the layout
+// expanded over the selected volumes.
+func unitsOf(opts Options) []build.Volume {
+	if opts.Units != nil {
+		return opts.Units
+	}
+	return Expand(opts)
 }
 
 // Run builds everything selected, one file at a time.
@@ -91,7 +107,7 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 		progress = func(string, ...any) {}
 	}
 
-	planned := Units(opts)
+	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
 	for _, volume := range planned {
 		if err := ctx.Err(); err != nil {
@@ -125,6 +141,7 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 		logx.Infof("%s: готово, %s, %s", build.Display(volume), HumanSize(len(built.Bytes)), time.Since(started).Round(time.Second))
 		results = append(results, Result{
 			Label:    volume.Label,
+			Parent:   volume.Parent,
 			Number:   volume.Number,
 			Chapters: len(volume.Chapters),
 			Path:     path,
@@ -153,7 +170,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 	if format == "" {
 		format = build.FormatCBZ
 	}
-	planned := Units(opts)
+	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
 	for _, volume := range planned {
 		if err := ctx.Err(); err != nil {
@@ -184,6 +201,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 		logx.Infof("%s: готово, глав %d, страниц %d, %s", label, built.Chapters, built.Pages, HumanSize(int(built.Size)))
 		results = append(results, Result{
 			Label:    volume.Label,
+			Parent:   volume.Parent,
 			Number:   volume.Number,
 			Chapters: built.Chapters,
 			Pages:    built.Pages,
@@ -203,16 +221,27 @@ func TitleDir(opts Options) string {
 	return filepath.Join(opts.OutDir, SafeName(opts.Title.Title))
 }
 
-// targetPath decides where a file goes and creates the folders. A title owns one folder: the whole
-// book, one file per volume or one file per chapter all live in it.
+// targetPath decides where a file goes and creates the folders. A title owns one folder; inside it
+// the layout decides whether files sit flat, in volume folders, or one file per chapter.
 func targetPath(opts Options, volume build.Volume, format string) (string, error) {
 	dir := TitleDir(opts)
+	name := ""
+	switch opts.Layout {
+	case build.LayoutSingle:
+		name = SafeName(opts.Title.Title) + "." + format
+	case build.LayoutVolumes:
+		name = VolumeDirName(volume) + "." + format
+	case build.LayoutVolumeFolder:
+		dir = filepath.Join(dir, VolumeDirName(volume))
+		name = VolumeDirName(volume) + "." + format
+	case build.LayoutVolumeChapters:
+		dir = filepath.Join(dir, VolumeDirName(volume))
+		name = SafeName(volume.Display) + "." + format
+	case build.LayoutChapters:
+		name = SafeName(volume.Display) + "." + format
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
-	}
-	name := SafeName(opts.Title.Title) + "." + format
-	if opts.Layout != build.LayoutSingle {
-		name = VolumeDirName(volume) + "." + format
 	}
 	return filepath.Join(dir, name), nil
 }
@@ -228,13 +257,15 @@ func writeFile(opts Options, volume build.Volume, format string, data []byte) (s
 	return path, nil
 }
 
-// VolumeDirName is the folder name of a volume in the output directory.
+// VolumeDirName is the folder name of a volume. The chapter title a unit may carry is not used
+// here: a folder is named after the volume, a file after what it holds.
 func VolumeDirName(volume build.Volume) string {
-	if volume.Display != "" {
-		return SafeName(volume.Display)
-	}
 	if volume.Number > 0 {
 		return fmt.Sprintf("Том %02d", volume.Number)
+	}
+	label := strings.TrimSpace(volume.Label)
+	if label != "" && label != "0" && label != "single" {
+		return "Том " + SafeName(label)
 	}
 	return "Без тома"
 }

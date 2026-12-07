@@ -21,6 +21,8 @@ type Volume struct {
 	// Display overrides the file and heading name when a unit is not a plain volume: a whole title
 	// in one file, or a single chapter.
 	Display string
+	// Parent is the volume a single-chapter unit belongs to, used for the folder name.
+	Parent string
 }
 
 // GroupVolumes splits chapters by the source's own volume label. Chapters without a volume go into
@@ -118,10 +120,14 @@ func PlanVolumes(kind source.Kind, chapters []source.Chapter) ([]Volume, error) 
 const (
 	// LayoutSingle puts the whole title into one file.
 	LayoutSingle = "single"
-	// LayoutVolumes writes one file per volume.
+	// LayoutVolumes writes one file per volume into the title folder.
 	LayoutVolumes = "volumes"
-	// LayoutChapters writes one file per chapter.
+	// LayoutVolumeFolder writes one file per volume, each in a folder of its own.
+	LayoutVolumeFolder = "volume-folder"
+	// LayoutChapters writes one file per chapter into the title folder.
 	LayoutChapters = "chapters"
+	// LayoutVolumeChapters writes one file per chapter, chapters grouped into volume folders.
+	LayoutVolumeChapters = "volume-chapters"
 )
 
 // File formats a title can be stored in.
@@ -130,16 +136,24 @@ const (
 	FormatEPUB = "epub"
 )
 
-// Layouts lists every storage layout in the order the bot offers them.
-var Layouts = []string{LayoutSingle, LayoutVolumes, LayoutChapters}
+// Layouts lists every storage layout in the order the utility offers them.
+var Layouts = []string{LayoutVolumes, LayoutVolumeFolder, LayoutChapters, LayoutVolumeChapters, LayoutSingle}
+
+// VolumeLayouts are the layouts that keep a volume whole. They are the only ones a novel can use,
+// because a chapter file of a novel would carry a book's worth of front matter per file.
+var VolumeLayouts = []string{LayoutVolumes, LayoutVolumeFolder, LayoutSingle}
 
 // LayoutTitle is the human-readable name of a layout.
 func LayoutTitle(layout string) string {
 	switch layout {
 	case LayoutSingle:
-		return "один файл"
+		return "весь тайтл одним файлом"
 	case LayoutChapters:
 		return "по главам"
+	case LayoutVolumeFolder:
+		return "по томам, каждый том в своей папке"
+	case LayoutVolumeChapters:
+		return "по главам в папках томов"
 	default:
 		return "по томам"
 	}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -21,6 +22,7 @@ import (
 	"github.com/Mimic890/yomibako/internal/config"
 	"github.com/Mimic890/yomibako/internal/logx"
 	"github.com/Mimic890/yomibako/internal/pipeline"
+	"github.com/Mimic890/yomibako/internal/source"
 	"github.com/Mimic890/yomibako/internal/state"
 	"github.com/Mimic890/yomibako/internal/tui"
 	"github.com/Mimic890/yomibako/internal/version"
@@ -79,8 +81,10 @@ func run(args []string) error {
 		return nil
 	case "init":
 		return runInit(rest)
-	case "add", "get", "download":
+	case "add":
 		return runAdd(rest)
+	case "get", "download", "pull":
+		return runGet(rest)
 	case "volumes", "vol":
 		return runVolumes(rest)
 	case "list", "ls":
@@ -174,17 +178,12 @@ func runInit(args []string) error {
 
 // ── add ─────────────────────────────────────────────────────────────────────────────────────────
 
+// runAdd reads the title card and writes it to state.json. Nothing is downloaded here: the download
+// command asks how to store the title before it starts.
 func runAdd(args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	var o options
 	o.register(fs)
-	volumes := fs.String("volumes", "", "тома: 1-5 или 1,2,7")
-	fs.StringVar(volumes, "v", "", "тома: 1-5 или 1,2,7")
-	all := fs.Bool("all", false, "все тома")
-	layout := fs.String("layout", "", "volumes, chapters или single")
-	fileFormat := fs.String("format", "", "epub или cbz")
-	force := fs.Bool("force", false, "пересобрать уже скачанное")
-	noImages := fs.Bool("no-images", false, "не встраивать иллюстрации")
 	if err := fs.Parse(reorderArgs(args)); err != nil {
 		return err
 	}
@@ -200,14 +199,123 @@ func runAdd(args []string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
 
-	fmt.Fprintln(os.Stderr, "читаю тайтл...")
+	info, err := a.Add(ctx, link)
+	if err != nil {
+		return err
+	}
+	printInfo(a, info)
+	return nil
+}
+
+// printInfo is the card add prints: what the site says, and what the state already has.
+func printInfo(a *app.App, info app.Info) {
+	fmt.Println(info.Title.Title)
+	if len(info.Title.AlternativeTitles) > 0 {
+		fmt.Println("  также:", strings.Join(info.Title.AlternativeTitles, ", "))
+	}
+	if len(info.Title.Authors) > 0 {
+		fmt.Println("  автор:", strings.Join(info.Title.Authors, ", "))
+	}
+	line := a.Registry.Label(info.SourceName) + " · " + string(info.Kind)
+	if info.Title.Status != "" {
+		line += " · " + info.Title.Status
+	}
+	fmt.Println("  " + line)
+
+	chapters := 0
+	for _, volume := range info.Volumes {
+		chapters += len(volume.Chapters)
+	}
+	fmt.Printf("  томов: %d, глав: %d\n", len(info.Volumes), chapters)
+	for i, volume := range info.Volumes {
+		if i == 5 {
+			fmt.Printf("  … и ещё %d томов\n", len(info.Volumes)-i)
+			break
+		}
+		fmt.Printf("    %-10s %d глав\n", build.VolumeTitle(volume.Label), len(volume.Chapters))
+	}
+	if info.Known > 0 {
+		fmt.Printf("  в state.json уже записано файлов: %d\n", info.Known)
+	}
+	fmt.Printf("\nзаписал в state.json: %s\n", a.Config.StatePath())
+	fmt.Println("качать: yomibako get \"" + info.Title.Title + "\"")
+}
+
+// ── get ─────────────────────────────────────────────────────────────────────────────────────────
+
+// runGet downloads a title that add recorded. The layout and the format are asked before anything
+// is fetched, so one command never guesses how a book should be stored.
+func runGet(args []string) error {
+	fs := flag.NewFlagSet("get", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	volumes := fs.String("volumes", "", "тома: 1-5 или 1,2,7")
+	fs.StringVar(volumes, "v", "", "тома: 1-5 или 1,2,7")
+	all := fs.Bool("all", false, "все тома")
+	layout := fs.String("layout", "", "volumes, volume-folder, chapters, volume-chapters, single")
+	fileFormat := fs.String("format", "", "epub или cbz")
+	force := fs.Bool("force", false, "пересобрать уже скачанное")
+	noImages := fs.Bool("no-images", false, "не встраивать иллюстрации")
+	yes := fs.Bool("yes", false, "не спрашивать, взять раскладку и формат по умолчанию")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	input := fs.Arg(0)
+	if input == "" {
+		return errors.New("нужен тайтл: ссылка или имя из state.json")
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	tracked, _, err := a.Tracked(input)
+	if err != nil {
+		return err
+	}
+	kind := source.Kind(tracked.Kind)
+
+	chosenLayout := *layout
+	chosenFormat := *fileFormat
+	if interactive() && !*yes {
+		if chosenLayout == "" {
+			options := app.LayoutsFor(kind)
+			titles := make([]string, 0, len(options))
+			for _, option := range options {
+				titles = append(titles, build.LayoutTitle(option))
+			}
+			chosenLayout, err = ask("как сохранять?", options, titles)
+			if err != nil {
+				return err
+			}
+		}
+		if chosenFormat == "" {
+			options := build.Formats(kind)
+			titles := make([]string, 0, len(options))
+			for _, option := range options {
+				titles = append(titles, build.FormatTitle(option))
+			}
+			chosenFormat, err = ask("в каком формате?", options, titles)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if chosenLayout == "" || chosenFormat == "" {
+		return errors.New("нужно указать --layout и --format (в неинтерактивном режиме спрашивать некого)")
+	}
+
+	ctx, cancel := commandContext()
+	defer cancel()
+
+	fmt.Fprintf(os.Stderr, "%s · %s · %s\n", tracked.Name, build.LayoutTitle(chosenLayout), build.FormatTitle(chosenFormat))
 	started := time.Now()
 	results, err := a.Download(ctx, app.DownloadOptions{
-		Link:     link,
+		Link:     input,
 		Volumes:  splitLabels(*volumes),
 		All:      *all || strings.TrimSpace(*volumes) == "",
-		Layout:   *layout,
-		Format:   *fileFormat,
+		Layout:   chosenLayout,
+		Format:   chosenFormat,
 		Force:    *force,
 		NoImages: *noImages,
 		Progress: func(format string, formatArgs ...any) {
@@ -216,7 +324,7 @@ func runAdd(args []string) error {
 		},
 		OnVolume: func(done, total int, result pipeline.Result) {
 			fmt.Fprintf(os.Stderr, "\r\033[K  [%d/%d] %s - %d глав, %s\n",
-				done, total, build.VolumeTitle(result.Label), result.Chapters, pipeline.HumanSize(result.Size))
+				done, total, fileLabel(result), result.Chapters, pipeline.HumanSize(result.Size))
 		},
 	})
 	fmt.Fprint(os.Stderr, "\r\033[K")
@@ -239,6 +347,57 @@ func runAdd(args []string) error {
 		fmt.Printf("главы без текста: %d (файл собран из остальных)\n", warnings)
 	}
 	return nil
+}
+
+// fileLabel names one finished file in the progress line.
+func fileLabel(result pipeline.Result) string {
+	if result.Parent != "" {
+		return build.VolumeTitle(result.Parent) + ": " + result.Label
+	}
+	return build.VolumeTitle(result.Label)
+}
+
+// ask offers numbered choices and returns what the user picked.
+func ask(question string, options, titles []string) (string, error) {
+	if len(options) == 0 {
+		return "", errors.New("нечего выбирать")
+	}
+	fmt.Println(question)
+	for i, option := range options {
+		fmt.Printf("  %d) %s\n", i+1, titleAt(titles, i, option))
+	}
+	for {
+		fmt.Print("номер: ")
+		var answer string
+		if _, err := fmt.Scanln(&answer); err != nil {
+			return "", errors.New("ответа нет: укажи --layout и --format")
+		}
+		if number, err := strconv.Atoi(answer); err == nil && number >= 1 && number <= len(options) {
+			return options[number-1], nil
+		}
+		for _, option := range options {
+			if strings.EqualFold(answer, option) {
+				return option, nil
+			}
+		}
+		fmt.Println("нет такого варианта, попробуй ещё")
+	}
+}
+
+func titleAt(titles []string, index int, fallback string) string {
+	if index < len(titles) {
+		return titles[index]
+	}
+	return fallback
+}
+
+// interactive reports whether there is a terminal to ask questions in.
+func interactive() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 // splitLabels turns "1-5,7" into the pieces the app understands.
@@ -271,7 +430,7 @@ func runVolumes(args []string) error {
 	ctx, cancel := commandContext()
 	defer cancel()
 
-	src, title, volumes, err := a.Plan(ctx, link)
+	src, title, volumes, err := a.PlanFor(ctx, link)
 	if err != nil {
 		return err
 	}
@@ -283,8 +442,8 @@ func runVolumes(args []string) error {
 	for _, volume := range volumes {
 		have := "-"
 		if recorded != nil {
-			if known, ok := recorded.Volume(volume.Label); ok {
-				have = fmt.Sprintf("да, %d глав", known.Chapters)
+			if count, ok := recorded.Downloaded(volume.Label); ok {
+				have = fmt.Sprintf("да, %d глав", count)
 			}
 		}
 		fmt.Fprintf(w, "%s\t%d\t%s\n", build.VolumeTitle(volume.Label), len(volume.Chapters), have)

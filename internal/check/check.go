@@ -49,15 +49,15 @@ func Check(ctx context.Context, src source.Source, title state.Title) Report {
 	report.Site = len(volumes)
 
 	for _, volume := range volumes {
-		recorded, ok := title.Volume(volume.Label)
+		recorded, ok := title.Downloaded(volume.Label)
 		if !ok {
 			report.New = append(report.New, volume)
 			continue
 		}
-		if len(volume.Chapters) > recorded.Chapters {
+		if recorded < len(volume.Chapters) {
 			report.Updated = append(report.Updated, Update{
 				Label: volume.Label,
-				Have:  recorded.Chapters,
+				Have:  recorded,
 				Site:  len(volume.Chapters),
 			})
 		}

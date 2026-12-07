@@ -103,6 +103,27 @@ func (a *App) Plan(ctx context.Context, link string) (source.Source, source.Titl
 	return src, title, volumes, nil
 }
 
+// PlanFor reads the volumes of a tracked title given by link or by name.
+func (a *App) PlanFor(ctx context.Context, input string) (source.Source, source.Title, []build.Volume, error) {
+	tracked, src, err := a.Tracked(input)
+	if err != nil {
+		return nil, source.Title{}, nil, err
+	}
+	title, err := src.Title(ctx, tracked.Slug)
+	if err != nil {
+		return nil, source.Title{}, nil, err
+	}
+	chapters, err := src.Chapters(ctx, title.Slug)
+	if err != nil {
+		return nil, source.Title{}, nil, err
+	}
+	volumes, err := build.PlanVolumes(src.Kind(), chapters)
+	if err != nil {
+		return nil, source.Title{}, nil, err
+	}
+	return src, title, volumes, nil
+}
+
 // Title resolves a link to the source serving it and its title card.
 func (a *App) Title(ctx context.Context, link string) (source.Source, source.Title, error) {
 	src, slug, err := a.Registry.Resolve(link)
@@ -127,14 +148,27 @@ func DefaultFormat(kind source.Kind) string {
 	return "epub"
 }
 
-// validLayout reports whether a layout name is one the builder knows.
-func validLayout(layout string) bool {
-	for _, known := range build.Layouts {
+// validLayout reports whether a layout name is one the builder knows for this kind. A novel is
+// always stored by volumes: a chapter file would repeat the book's front matter in every file.
+func validLayout(kind source.Kind, layout string) bool {
+	allowed := build.Layouts
+	if kind != source.KindManga {
+		allowed = build.VolumeLayouts
+	}
+	for _, known := range allowed {
 		if layout == known {
 			return true
 		}
 	}
 	return false
+}
+
+// LayoutsFor lists the layouts offered for a kind, in menu order.
+func LayoutsFor(kind source.Kind) []string {
+	if kind == source.KindManga {
+		return build.Layouts
+	}
+	return build.VolumeLayouts
 }
 
 // validFormat reports whether a source kind can be written in a format: a novel needs a text
@@ -210,6 +244,77 @@ func cutDash(value string) (int, int, bool) {
 	return from, to, true
 }
 
+// Info is what adding a title produces: the card, its volumes and what the state already knows.
+type Info struct {
+	SourceName string
+	Title      source.Title
+	Kind       source.Kind
+	Volumes    []build.Volume
+	Layout     string
+	Format     string
+	// Known is how many volumes the state already holds for this title.
+	Known int
+}
+
+// Add reads a title and records it in the state file. Nothing is downloaded: the download command
+// decides the layout and the format later.
+func (a *App) Add(ctx context.Context, link string) (Info, error) {
+	src, title, volumes, err := a.Plan(ctx, link)
+	if err != nil {
+		return Info{}, err
+	}
+	entry := a.State.Upsert(state.Title{
+		Source: src.Name(),
+		Slug:   title.Slug,
+		Name:   title.Title,
+		Kind:   string(src.Kind()),
+		Status: title.Status,
+	})
+	if err := a.Save(); err != nil {
+		return Info{}, err
+	}
+	return Info{
+		SourceName: src.Name(),
+		Title:      title,
+		Kind:       src.Kind(),
+		Volumes:    volumes,
+		Layout:     entry.Layout,
+		Format:     entry.Format,
+		Known:      len(entry.Volumes),
+	}, nil
+}
+
+// Tracked finds a title in the state by link or by name.
+func (a *App) Tracked(input string) (*state.Title, source.Source, error) {
+	if src, slug, err := a.Registry.Resolve(input); err == nil {
+		if found := a.State.Find(src.Name(), slug); found != nil {
+			return found, src, nil
+		}
+		return nil, src, fmt.Errorf("%s нет в state.json: сначала yomibako add <ссылка>", input)
+	}
+
+	needle := strings.ToLower(strings.TrimSpace(input))
+	var partial *state.Title
+	for i := range a.State.Titles {
+		title := &a.State.Titles[i]
+		if strings.ToLower(title.Name) == needle || strings.EqualFold(title.Slug, needle) {
+			partial = title
+			break
+		}
+		if partial == nil && strings.Contains(strings.ToLower(title.Name), needle) {
+			partial = title
+		}
+	}
+	if partial == nil {
+		return nil, nil, fmt.Errorf("не нашёл %q в state.json: yomibako add <ссылка>", input)
+	}
+	src, ok := a.Registry.ByName(partial.Source)
+	if !ok {
+		return nil, nil, fmt.Errorf("источник %q не настроен", partial.Source)
+	}
+	return partial, src, nil
+}
+
 // DownloadOptions describes one download.
 type DownloadOptions struct {
 	Link    string
@@ -226,47 +331,49 @@ type DownloadOptions struct {
 	OnVolume  func(done, total int, result pipeline.Result)
 }
 
-// Download builds the selected volumes and records them in the state file.
+// Download builds the selected volumes in the chosen layout and records them in the state file.
 func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Result, error) {
-	src, title, volumes, err := a.Plan(ctx, opts.Link)
+	tracked, src, err := a.Tracked(opts.Link)
 	if err != nil {
 		return nil, err
 	}
-
+	title, err := src.Title(ctx, tracked.Slug)
+	if err != nil {
+		return nil, err
+	}
+	chapters, err := src.Chapters(ctx, title.Slug)
+	if err != nil {
+		return nil, err
+	}
+	volumes, err := build.PlanVolumes(src.Kind(), chapters)
+	if err != nil {
+		return nil, err
+	}
 	selected, err := Select(volumes, opts.Volumes, opts.All)
 	if err != nil {
 		return nil, err
 	}
 
-	layout := opts.Layout
-	if layout == "" {
-		layout = DefaultLayout(src.Kind())
+	layout := firstNonEmpty(opts.Layout, tracked.Layout, DefaultLayout(src.Kind()))
+	if !validLayout(src.Kind(), layout) {
+		return nil, fmt.Errorf("раскладка %q не подходит для %s: %s", layout, src.Kind(), strings.Join(build.VolumeLayouts, ", "))
 	}
-	if !validLayout(layout) {
-		return nil, fmt.Errorf("раскладка %q не поддерживается: volumes, chapters, single", layout)
-	}
-	format := opts.Format
-	if format == "" {
-		format = DefaultFormat(src.Kind())
-	}
+	format := firstNonEmpty(opts.Format, tracked.Format, DefaultFormat(src.Kind()))
 	if !validFormat(src.Kind(), format) {
 		return nil, fmt.Errorf("формат %q не подходит для %s: %s", format, src.Kind(), strings.Join(build.Formats(src.Kind()), ", "))
 	}
 
-	recorded := a.State.Find(src.Name(), title.Slug)
-	if recorded != nil && !opts.Force {
-		skip := make(map[string]bool, len(recorded.Volumes))
-		for _, volume := range recorded.Volumes {
-			skip[volume.Label] = true
-		}
-		pending := make([]build.Volume, 0, len(selected))
-		for _, volume := range selected {
-			if !skip[volume.Label] {
-				pending = append(pending, volume)
+	prepared := pipeline.Expand(pipeline.Options{Title: title, Volumes: selected, Layout: layout})
+	if !opts.Force {
+		pending := make([]build.Volume, 0, len(prepared))
+		for _, unit := range prepared {
+			if _, have := tracked.Volume(unit.Label); have {
+				continue
 			}
+			pending = append(pending, unit)
 		}
-		selected = pending
-		if len(selected) == 0 {
+		prepared = pending
+		if len(prepared) == 0 {
 			return nil, fmt.Errorf("всё выбранное уже скачано - пересобрать можно с --force")
 		}
 	}
@@ -282,6 +389,7 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 		Source:        src,
 		Title:         title,
 		Volumes:       selected,
+		Units:         prepared,
 		Covers:        covers,
 		Layout:        layout,
 		Format:        format,
@@ -302,7 +410,17 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 	return pipeline.Run(ctx, runOpts)
 }
 
-// record writes one finished volume into the state and saves the file, so an interrupted run keeps
+// firstNonEmpty returns the first value that is not blank.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// record writes one finished file into the state and saves the file, so an interrupted run keeps
 // everything it already built.
 func (a *App) record(src source.Source, title source.Title, layout, format string, result pipeline.Result) {
 	dir := filepath.Join(a.Config.OutPath(), pipeline.SafeName(title.Title))
@@ -318,6 +436,7 @@ func (a *App) record(src source.Source, title source.Title, layout, format strin
 	})
 	entry.SetVolume(state.Volume{
 		Label:    result.Label,
+		Volume:   result.Parent,
 		Number:   result.Number,
 		Chapters: result.Chapters,
 		File:     relativeTo(dir, result.Path),

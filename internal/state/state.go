@@ -13,9 +13,13 @@ import (
 	"time"
 )
 
-// Volume is one downloaded volume of a title.
+// Volume is one downloaded file of a title: a whole volume, or a single chapter when the title is
+// stored chapter by chapter.
 type Volume struct {
-	Label    string `json:"label"`
+	// Label is what was written: the volume label, or the chapter title for a chapter file.
+	Label string `json:"label"`
+	// Volume is the volume a chapter file belongs to; empty when the file is a volume itself.
+	Volume   string `json:"volume,omitempty"`
 	Number   int    `json:"number,omitempty"`
 	Chapters int    `json:"chapters"`
 	// File is the path of the built file, relative to the title directory when possible.
@@ -162,6 +166,24 @@ func (t *Title) Volume(label string) (Volume, bool) {
 		}
 	}
 	return Volume{}, false
+}
+
+// Downloaded says how many chapters of a volume are on disk, whichever layout the title uses: a
+// volume file counts its chapters, a chapter file counts as one.
+func (t *Title) Downloaded(volumeLabel string) (int, bool) {
+	total, found := 0, false
+	for _, volume := range t.Volumes {
+		if volume.Label != volumeLabel && volume.Volume != volumeLabel {
+			continue
+		}
+		found = true
+		if volume.Chapters > 0 {
+			total += volume.Chapters
+			continue
+		}
+		total++
+	}
+	return total, found
 }
 
 // Pending removes every recorded volume whose label is not among the ones actually on disk. It is

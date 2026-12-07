@@ -19,9 +19,9 @@ func testVolumes() []build.Volume {
 	}
 }
 
-func TestUnitsSingleFile(t *testing.T) {
+func TestExpandSingleFile(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes(), Layout: build.LayoutSingle}
-	units := Units(opts)
+	units := Expand(opts)
 	if len(units) != 1 {
 		t.Fatalf("expected one unit, got %d", len(units))
 	}
@@ -30,9 +30,9 @@ func TestUnitsSingleFile(t *testing.T) {
 	}
 }
 
-func TestUnitsPerChapter(t *testing.T) {
+func TestExpandPerChapter(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes(), Layout: build.LayoutChapters}
-	units := Units(opts)
+	units := Expand(opts)
 	if len(units) != 3 {
 		t.Fatalf("expected one unit per chapter, got %d", len(units))
 	}
@@ -48,9 +48,9 @@ func TestUnitsPerChapter(t *testing.T) {
 	}
 }
 
-func TestUnitsPerVolume(t *testing.T) {
+func TestExpandPerVolume(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes()}
-	units := Units(opts)
+	units := Expand(opts)
 	if len(units) != 2 {
 		t.Fatalf("expected one unit per volume, got %d", len(units))
 	}
