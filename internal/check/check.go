@@ -1,71 +1,40 @@
-// Package check compares a title with its source: which volumes are new, and which already built
-// volumes have grown since they were downloaded.
+// Package check compares a tracked title with its source: which volumes are new, and which of the
+// downloaded volumes have grown since they were built.
+//
+// The check works from the state file alone, so it answers "is there something new" without the
+// downloaded files being present.
 package check
 
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/source"
-	"github.com/Mimic890/yomibako/internal/store"
+	"github.com/Mimic890/yomibako/internal/state"
 )
 
-// Update describes a volume that exists in the database but has more chapters on the site.
+// Update describes a recorded volume that has more chapters on the site.
 type Update struct {
 	Label string
 	Have  int
 	Site  int
 }
 
-// TitleReport is the result for one title.
-type TitleReport struct {
-	Title   store.Title
-	New     []build.Volume
+// Report is the result for one title.
+type Report struct {
+	Title  state.Title
+	Source source.Source
+	New    []build.Volume
+	// Site is how many volumes the source has in total, for a summary line.
+	Site    int
 	Updated []Update
-	Skipped bool
 	Err     error
 }
 
-// Resolver returns the source a stored title belongs to.
-type Resolver func(title store.Title) (source.Source, bool)
-
-// Options tunes a bulk run.
-type Options struct {
-	// SkipCompleted leaves finished titles alone: their chapters do not appear any more, and a
-	// manual link still checks them.
-	SkipCompleted bool
-}
-
-// Run checks every title in the database: there are no subscriptions and no timer, the command
-// checks whatever is tracked.
-func Run(ctx context.Context, st *store.Store, resolve Resolver, opts Options) ([]TitleReport, error) {
-	titles, err := st.Titles(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	reports := make([]TitleReport, 0, len(titles))
-	for _, title := range titles {
-		if opts.SkipCompleted && Completed(title.Status) {
-			reports = append(reports, TitleReport{Title: title, Skipped: true})
-			continue
-		}
-		reports = append(reports, Check(ctx, st, resolve, title))
-	}
-	return reports, nil
-}
-
-// Check inspects one title, whatever its status.
-func Check(ctx context.Context, st *store.Store, resolve Resolver, title store.Title) TitleReport {
-	report := TitleReport{Title: title}
-
-	src, ok := resolve(title)
-	if !ok {
-		report.Err = fmt.Errorf("источник %q не настроен", title.Source)
-		return report
-	}
+// Check inspects one tracked title.
+func Check(ctx context.Context, src source.Source, title state.Title) Report {
+	report := Report{Title: title, Source: src}
 
 	chapters, err := src.Chapters(ctx, title.Slug)
 	if err != nil {
@@ -77,62 +46,68 @@ func Check(ctx context.Context, st *store.Store, resolve Resolver, title store.T
 		report.Err = err
 		return report
 	}
-
-	recorded, err := st.Volumes(ctx, title.ID)
-	if err != nil {
-		report.Err = err
-		return report
-	}
-	byLabel := make(map[string]store.Volume, len(recorded))
-	for _, volume := range recorded {
-		byLabel[volume.Label] = volume
-	}
+	report.Site = len(volumes)
 
 	for _, volume := range volumes {
-		known, ok := byLabel[volume.Label]
+		recorded, ok := title.Volume(volume.Label)
 		if !ok {
 			report.New = append(report.New, volume)
 			continue
 		}
-		// A volume adopted from the library has no chapter count yet; fill it in silently.
-		if known.Chapters == 0 && len(volume.Chapters) > 0 {
-			_ = st.SetVolumeChapters(ctx, title.ID, volume.Label, len(volume.Chapters))
-			continue
-		}
-		if len(volume.Chapters) > known.Chapters {
+		if len(volume.Chapters) > recorded.Chapters {
 			report.Updated = append(report.Updated, Update{
 				Label: volume.Label,
-				Have:  known.Chapters,
+				Have:  recorded.Chapters,
 				Site:  len(volume.Chapters),
 			})
 		}
 	}
-
-	last := ""
-	if len(volumes) > 0 {
-		last = volumes[len(volumes)-1].Label
-	}
-	_ = st.MarkChecked(ctx, title.ID, last)
-
-	// The source's own state is refreshed on every check, so a title that ended is recognised
-	// without a manual switch.
-	if info, err := src.Title(ctx, title.Slug); err == nil && info.Status != "" {
-		_ = st.SetTitleStatus(ctx, title.ID, info.Status)
-		report.Title.Status = info.Status
-	}
 	return report
 }
 
-// Completed tells whether a source reports the title as finished.
-func Completed(status string) bool {
-	value := strings.ToLower(strings.TrimSpace(status))
-	if value == "" {
-		return false
+// HasNews reports whether the title has anything not downloaded yet.
+func (r Report) HasNews() bool {
+	return len(r.New) > 0 || len(r.Updated) > 0
+}
+
+// Summary is a one-line description of what is new, empty when nothing is.
+func (r Report) Summary() string {
+	if r.Err != nil {
+		return "ошибка: " + r.Err.Error()
 	}
-	for _, marker := range []string{"заверш", "completed", "complete", "finished", "выпуск окончен"} {
-		if strings.Contains(value, marker) {
-			return true
+	if !r.HasNews() {
+		return "нового нет"
+	}
+	out := ""
+	if len(r.New) > 0 {
+		out += fmt.Sprintf("новых томов: %d (%s)", len(r.New), labels(r.New))
+	}
+	if len(r.Updated) > 0 {
+		if out != "" {
+			out += ", "
+		}
+		out += "выросли: "
+		for i, update := range r.Updated {
+			if i > 0 {
+				out += ", "
+			}
+			out += fmt.Sprintf("%s (%d → %d глав)", build.VolumeTitle(update.Label), update.Have, update.Site)
 		}
 	}
-	return false
+	return out
+}
+
+func labels(volumes []build.Volume) string {
+	out := ""
+	for i, volume := range volumes {
+		if i > 0 {
+			out += ", "
+		}
+		if i == 5 {
+			out += fmt.Sprintf("и ещё %d", len(volumes)-i)
+			break
+		}
+		out += volume.Label
+	}
+	return out
 }

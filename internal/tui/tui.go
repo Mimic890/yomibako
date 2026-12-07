@@ -1,0 +1,806 @@
+// Package tui is the interactive menu: pick a link, pick volumes, watch the download, check for
+// new chapters and keep the cookies fresh without remembering any command.
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/Mimic890/yomibako/internal/app"
+	"github.com/Mimic890/yomibako/internal/build"
+	"github.com/Mimic890/yomibako/internal/check"
+	"github.com/Mimic890/yomibako/internal/pipeline"
+	"github.com/Mimic890/yomibako/internal/source"
+)
+
+// Run starts the menu for a project directory.
+func Run(home string) error {
+	a, err := app.Open(home)
+	if err != nil {
+		return err
+	}
+	program := tea.NewProgram(newModel(a), tea.WithAltScreen())
+	_, err = program.Run()
+	return err
+}
+
+var (
+	styleTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	styleMuted  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	styleAccent = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
+	styleOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	styleWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	styleErr    = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	stylePick   = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("255"))
+	styleHelp   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	styleBox    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 2)
+)
+
+type screen int
+
+const (
+	screenMenu screen = iota
+	screenURL
+	screenVolumes
+	screenProgress
+	screenDone
+	screenTitles
+	screenCheck
+	screenCookies
+	screenCookieInput
+	screenInfo
+)
+
+type menuItem struct {
+	title string
+	hint  string
+}
+
+var menu = []menuItem{
+	{"Скачать по ссылке", "вставь ссылку на тайтл и выбери тома"},
+	{"Мои тайтлы", "что уже скачано и куда"},
+	{"Проверить новые главы", "спросить сайты по записям в state.json"},
+	{"Куки", "вставить строку Cookie или cookies.txt"},
+	{"Папка проекта", "где лежат конфиг, state и файлы"},
+	{"Выход", ""},
+}
+
+// messages
+type volumesMsg struct {
+	src     source.Source
+	title   source.Title
+	volumes []build.Volume
+	err     error
+}
+type progressMsg struct {
+	label      string
+	chapters   int
+	total      int
+	done       int
+	volumes    int
+	allVolumes int
+}
+type volumeMsg struct {
+	done, total int
+	result      pipeline.Result
+}
+type downloadMsg struct {
+	results []pipeline.Result
+	err     error
+	dur     time.Duration
+}
+type checkMsg struct{ reports []check.Report }
+type cookieSavedMsg struct {
+	name  string
+	count int
+	err   error
+}
+
+// Model is the whole UI state.
+type Model struct {
+	app    *app.App
+	home   string
+	screen screen
+	width  int
+	height int
+	cursor int
+
+	menuItems []menuItem
+	input     textinput.Model
+	inputFor  string
+
+	spinner spinner.Model
+
+	src     source.Source
+	title   source.Title
+	link    string
+	volumes []build.Volume
+	chosen  map[string]bool
+	pick    int
+
+	chapters     int
+	allChapters  int
+	volumeDone   int
+	volumeTotal  int
+	currentLabel string
+
+	results []pipeline.Result
+	dur     time.Duration
+	reports []check.Report
+	cookies []app.CookieInfo
+
+	err     error
+	busy    bool
+	status  string
+	channel chan tea.Msg
+	cancel  context.CancelFunc
+}
+
+func newModel(a *app.App) *Model {
+	input := textinput.New()
+	input.Placeholder = "https://ranobelib.me/ru/book/..."
+	input.CharLimit = 0
+	input.Width = 72
+	input.Prompt = "> "
+
+	spin := spinner.New()
+	spin.Spinner = spinner.Dot
+	spin.Style = styleAccent
+
+	return &Model{
+		app:       a,
+		home:      a.Config.ProjectDir,
+		screen:    screenMenu,
+		menuItems: menu,
+		input:     input,
+		spinner:   spin,
+		chosen:    map[string]bool{},
+	}
+}
+
+func (m *Model) Init() tea.Cmd { return nil }
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		return m, nil
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+	case volumesMsg:
+		m.busy = false
+		m.status = ""
+		if msg.err != nil {
+			m.err = msg.err
+			return m, nil
+		}
+		m.src, m.title, m.volumes = msg.src, msg.title, msg.volumes
+		m.chosen = map[string]bool{}
+		m.pick = 0
+		m.screen = screenVolumes
+		return m, nil
+	case progressMsg:
+		m.currentLabel = msg.label
+		m.chapters = msg.chapters
+		m.allChapters = msg.total
+		m.volumeDone = msg.done
+		m.volumeTotal = msg.allVolumes
+		return m, m.wait()
+	case volumeMsg:
+		m.volumeDone = msg.done
+		m.volumeTotal = msg.total
+		m.results = append(m.results, msg.result)
+		return m, m.wait()
+	case downloadMsg:
+		m.busy = false
+		m.results = msg.results
+		m.dur = msg.dur
+		m.err = msg.err
+		m.screen = screenDone
+		return m, nil
+	case checkMsg:
+		m.busy = false
+		m.reports = msg.reports
+		m.screen = screenCheck
+		return m, nil
+	case cookieSavedMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.err = msg.err
+			m.status = ""
+			return m, nil
+		}
+		m.cookies = m.app.Cookies()
+		m.screen = screenCookies
+		m.status = fmt.Sprintf("куки %s сохранены: %d штук", m.app.Registry.Label(msg.name), msg.count)
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if key.String() == "ctrl+c" {
+		if m.cancel != nil {
+			m.cancel()
+		}
+		return m, tea.Quit
+	}
+
+	switch m.screen {
+	case screenMenu:
+		return m.keyMenu(key)
+	case screenURL:
+		return m.keyInput(key, "url")
+	case screenCookieInput:
+		return m.keyInput(key, "cookie")
+	case screenVolumes:
+		return m.keyVolumes(key)
+	case screenProgress:
+		if key.String() == "esc" && m.cancel != nil {
+			m.cancel()
+			m.status = "останавливаю после текущей главы"
+		}
+		return m, nil
+	case screenDone, screenTitles, screenCheck, screenInfo:
+		if key.String() == "esc" || key.String() == "q" || key.String() == "enter" {
+			m.err = nil
+			m.screen = screenMenu
+			m.status = ""
+		}
+		return m, nil
+	case screenCookies:
+		return m.keyCookies(key)
+	}
+	return m, nil
+}
+
+func (m *Model) keyMenu(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+	case "down", "j":
+		if m.cursor < len(m.menuItems)-1 {
+			m.cursor++
+		}
+	case "q":
+		return m, tea.Quit
+	case "enter", " ":
+		return m.choose(m.cursor)
+	}
+	return m, nil
+}
+
+func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
+	m.err = nil
+	m.status = ""
+	switch index {
+	case 0:
+		m.input.SetValue("")
+		m.input.Focus()
+		m.screen = screenURL
+		return m, textinput.Blink
+	case 1:
+		m.screen = screenTitles
+		return m, nil
+	case 2:
+		m.busy = true
+		m.screen = screenCheck
+		return m, m.startCheck()
+	case 3:
+		m.cookies = m.app.Cookies()
+		m.screen = screenCookies
+		m.cursor = 0
+		return m, nil
+	case 4:
+		m.screen = screenInfo
+		return m, nil
+	default:
+		return m, tea.Quit
+	}
+}
+
+func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.input.Blur()
+		m.screen = screenMenu
+		if purpose == "cookie" {
+			m.screen = screenCookies
+		}
+		return m, nil
+	case "enter":
+		value := strings.TrimSpace(m.input.Value())
+		if value == "" {
+			return m, nil
+		}
+		m.input.Blur()
+		if purpose == "url" {
+			m.link = value
+			m.busy = true
+			m.status = "читаю тайтл..."
+			return m, m.loadVolumes(value)
+		}
+		m.busy = true
+		m.status = "сохраняю куки..."
+		name := m.inputFor
+		return m, m.saveCookie(name, []byte(value))
+	}
+
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(key)
+	return m, cmd
+}
+
+func (m *Model) keyVolumes(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	total := len(m.volumes)
+	switch key.String() {
+	case "esc":
+		m.screen = screenMenu
+		return m, nil
+	case "up", "k":
+		if m.pick > 0 {
+			m.pick--
+		}
+	case "down", "j":
+		if m.pick < total-1 {
+			m.pick++
+		}
+	case " ":
+		if total > 0 {
+			label := m.volumes[m.pick].Label
+			m.chosen[label] = !m.chosen[label]
+		}
+	case "a":
+		if len(m.chosen) == total {
+			m.chosen = map[string]bool{}
+			return m, nil
+		}
+		all := make(map[string]bool, total)
+		for _, volume := range m.volumes {
+			all[volume.Label] = true
+		}
+		m.chosen = all
+	case "n":
+		// Everything that is not recorded yet.
+		recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
+		m.chosen = map[string]bool{}
+		for _, volume := range m.volumes {
+			known := false
+			if recorded != nil {
+				_, known = recorded.Volume(volume.Label)
+			}
+			if !known {
+				m.chosen[volume.Label] = true
+			}
+		}
+	case "enter":
+		selected := make([]string, 0, len(m.chosen))
+		for _, volume := range m.volumes {
+			if m.chosen[volume.Label] {
+				selected = append(selected, volume.Label)
+			}
+		}
+		if len(selected) == 0 {
+			m.status = "ничего не выбрано: пробел отмечает том, a - все"
+			return m, nil
+		}
+		m.busy = true
+		m.results = nil
+		m.volumeDone, m.volumeTotal = 0, len(selected)
+		m.screen = screenProgress
+		return m, m.startDownload(selected)
+	}
+	return m, nil
+}
+
+func (m *Model) keyCookies(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc", "q":
+		m.screen = screenMenu
+	case "up", "k":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+	case "down", "j":
+		if m.cursor < len(m.cookies)-1 {
+			m.cursor++
+		}
+	case "d":
+		if len(m.cookies) > 0 {
+			name := m.cookies[m.cursor].Name
+			if err := m.app.ClearCookie(name); err != nil {
+				m.err = err
+				break
+			}
+			m.cookies = m.app.Cookies()
+			m.status = "куки " + m.app.Registry.Label(name) + " удалены"
+		}
+	case "enter":
+		if len(m.cookies) > 0 {
+			name := m.cookies[m.cursor].Name
+			m.inputFor = name
+			m.input.SetValue("")
+			m.input.Placeholder = "вставь строку Cookie: ***; ..."
+			m.input.Focus()
+			m.screen = screenCookieInput
+			return m, textinput.Blink
+		}
+	}
+	return m, nil
+}
+
+// ── commands ────────────────────────────────────────────────────────────────────────────────────
+
+func (m *Model) wait() tea.Cmd {
+	channel := m.channel
+	return func() tea.Msg {
+		if channel == nil {
+			return nil
+		}
+		return <-channel
+	}
+}
+
+func (m *Model) loadVolumes(link string) tea.Cmd {
+	a := m.app
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		src, title, volumes, err := a.Plan(ctx, link)
+		return volumesMsg{src: src, title: title, volumes: volumes, err: err}
+	}
+}
+
+func (m *Model) startDownload(labels []string) tea.Cmd {
+	a := m.app
+	link := m.link
+	layout := ""
+	format := ""
+	if m.title.Title != "" {
+		layout = app.DefaultLayout(m.src.Kind())
+		format = app.DefaultFormat(m.src.Kind())
+	}
+
+	channel := make(chan tea.Msg, 512)
+	m.channel = channel
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+
+	opts := app.DownloadOptions{
+		Link:    link,
+		Volumes: labels,
+		Layout:  layout,
+		Format:  format,
+		Progress: func(format_ string, args ...any) {
+			line := fmt.Sprintf(format_, args...)
+			select {
+			case channel <- progressMsg{label: line}:
+			default:
+			}
+		},
+		OnChapter: func(done, total int) {
+			select {
+			case channel <- progressMsg{chapters: done, total: total}:
+			default:
+			}
+		},
+		OnVolume: func(done, total int, result pipeline.Result) {
+			select {
+			case channel <- volumeMsg{done: done, total: total, result: result}:
+			default:
+			}
+		},
+	}
+
+	go func() {
+		started := time.Now()
+		results, err := a.Download(ctx, opts)
+		cancel()
+		channel <- downloadMsg{results: results, err: err, dur: time.Since(started)}
+	}()
+	return m.wait()
+}
+
+func (m *Model) startCheck() tea.Cmd {
+	a := m.app
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		reports := a.Reports(ctx)
+		for i := range reports {
+			if reports[i].Err == nil {
+				if recorded := a.State.Find(reports[i].Title.Source, reports[i].Title.Slug); recorded != nil {
+					recorded.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+			}
+		}
+		_ = a.Save()
+		return checkMsg{reports: reports}
+	}
+}
+
+func (m *Model) saveCookie(name string, body []byte) tea.Cmd {
+	a := m.app
+	return func() tea.Msg {
+		count, err := a.SetCookie(name, body)
+		return cookieSavedMsg{name: name, count: count, err: err}
+	}
+}
+
+// ── view ───────────────────────────────────────────────────────────────────────────────────────
+
+func (m *Model) View() string {
+	var body string
+	switch m.screen {
+	case screenMenu:
+		body = m.viewMenu()
+	case screenURL:
+		body = m.viewURL()
+	case screenVolumes:
+		body = m.viewVolumes()
+	case screenProgress:
+		body = m.viewProgress()
+	case screenDone:
+		body = m.viewDone()
+	case screenTitles:
+		body = m.viewTitles()
+	case screenCheck:
+		body = m.viewCheck()
+	case screenCookies:
+		body = m.viewCookies()
+	case screenCookieInput:
+		body = m.viewCookieInput()
+	case screenInfo:
+		body = m.viewInfo()
+	}
+
+	if m.err != nil {
+		body += "\n" + styleErr.Render("ошибка: "+m.err.Error())
+	}
+	if m.status != "" {
+		body += "\n" + styleMuted.Render(m.status)
+	}
+	return lipgloss.NewStyle().Padding(1, 2).Render(m.header() + "\n\n" + body)
+}
+
+func (m *Model) header() string {
+	left := styleTitle.Render("yomibako")
+	right := styleHelp.Render(m.home)
+	return lipgloss.JoinHorizontal(lipgloss.Center, left, "  ", right)
+}
+
+func (m *Model) viewMenu() string {
+	lines := make([]string, 0, len(m.menuItems))
+	for i, item := range m.menuItems {
+		cursor := "  "
+		title := item.title
+		hint := styleHelp.Render(item.hint)
+		if i == m.cursor {
+			cursor = styleAccent.Render("▸ ")
+			title = stylePick.Render(" " + item.title + " ")
+		}
+		lines = append(lines, cursor+title+"  "+hint)
+	}
+	stats := fmt.Sprintf("тайтлов: %d · томов: %d", len(m.app.State.Titles), totalVolumes(m.app))
+	footer := styleHelp.Render("↑↓ выбор · enter открыть · q выход")
+	return strings.Join(lines, "\n") + "\n\n" + styleMuted.Render(stats) + "\n" + footer
+}
+
+func (m *Model) viewURL() string {
+	return styleAccent.Render("ссылка на тайтл") + "\n\n" + m.input.View() +
+		"\n\n" + styleHelp.Render("enter прочитать · esc назад")
+}
+
+func (m *Model) viewVolumes() string {
+	var out strings.Builder
+	out.WriteString(styleAccent.Render(m.title.Title) + "  " + styleMuted.Render(m.app.Registry.Label(m.src.Name())) + "\n")
+	out.WriteString(styleMuted.Render(fmt.Sprintf("томов: %d, глав: %d", len(m.volumes), countChapters(m.volumes))) + "\n\n")
+
+	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
+	visible := m.height - 12
+	if visible < 5 {
+		visible = 20
+	}
+	start := 0
+	if m.pick >= visible {
+		start = m.pick - visible + 1
+	}
+	for i := start; i < len(m.volumes) && i < start+visible; i++ {
+		volume := m.volumes[i]
+		mark := "[ ]"
+		if m.chosen[volume.Label] {
+			mark = styleOK.Render("[x]")
+		}
+		line := fmt.Sprintf("%s %-10s %4d глав", mark, build.VolumeTitle(volume.Label), len(volume.Chapters))
+		if recorded != nil {
+			if known, ok := recorded.Volume(volume.Label); ok {
+				line += styleOK.Render(fmt.Sprintf("  скачан (%d)", known.Chapters))
+			}
+		}
+		if i == m.pick {
+			line = stylePick.Render(" " + line + " ")
+		}
+		out.WriteString(line + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("пробел отметить · a все · n только новое · enter скачать · esc назад"))
+	return out.String()
+}
+
+func (m *Model) viewProgress() string {
+	bar := progressBar(m.chapters, m.allChapters, 40)
+	out := styleAccent.Render("скачиваю") + "\n\n"
+	out += fmt.Sprintf("том %d из %d\n", max(m.volumeDone, 1), max(m.volumeTotal, 1))
+	out += bar + fmt.Sprintf("  %d/%d глав\n\n", m.chapters, m.allChapters)
+	if m.currentLabel != "" {
+		out += styleMuted.Render(m.currentLabel)
+	}
+	out += "\n\n" + styleHelp.Render("esc остановить")
+	return out
+}
+
+func (m *Model) viewDone() string {
+	var out strings.Builder
+	if m.err != nil {
+		out.WriteString(styleErr.Render("не получилось: "+m.err.Error()) + "\n\n")
+	}
+	if len(m.results) > 0 {
+		out.WriteString(styleOK.Render("готово") + styleMuted.Render(fmt.Sprintf(" · %d файлов · %s", len(m.results), m.dur.Round(time.Second))) + "\n\n")
+		limit := len(m.results)
+		if limit > 12 {
+			limit = 12
+		}
+		for _, result := range m.results[:limit] {
+			out.WriteString(fmt.Sprintf("  %-12s %4d глав  %8s\n", build.VolumeTitle(result.Label), result.Chapters, pipeline.HumanSize(result.Size)))
+		}
+		if len(m.results) > limit {
+			out.WriteString(styleMuted.Render(fmt.Sprintf("  … и ещё %d", len(m.results)-limit)) + "\n")
+		}
+		out.WriteString("\n" + styleMuted.Render(m.app.Config.OutPath()) + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("enter в меню"))
+	return out.String()
+}
+
+func (m *Model) viewTitles() string {
+	stats := fmt.Sprintf("папка: %s\nstate: %s\n\n", m.app.Config.OutPath(), m.app.Config.StatePath())
+	if len(m.app.State.Titles) == 0 {
+		return stats + styleMuted.Render("пока ничего не скачано") + "\n\n" + styleHelp.Render("esc в меню")
+	}
+	var out strings.Builder
+	out.WriteString(stats)
+	out.WriteString(styleMuted.Render(fmt.Sprintf("%-38s %-12s %6s %6s\n", "ТАЙТЛ", "ИСТОЧНИК", "ТОМОВ", "ГЛАВ")))
+	for _, title := range m.app.State.Titles {
+		chapters := 0
+		for _, volume := range title.Volumes {
+			chapters += volume.Chapters
+		}
+		name := title.Name
+		if len([]rune(name)) > 36 {
+			name = string([]rune(name)[:35]) + "…"
+		}
+		out.WriteString(fmt.Sprintf("%-38s %-12s %6d %6d\n", name, m.app.Registry.Label(title.Source), len(title.Volumes), chapters))
+	}
+	out.WriteString("\n" + styleHelp.Render("esc в меню · yomibako list показывает пути"))
+	return out.String()
+}
+
+func (m *Model) viewCheck() string {
+	if m.busy {
+		return m.spinner.View() + " спрашиваю сайты по записям в state.json..."
+	}
+	if len(m.reports) == 0 {
+		return styleMuted.Render("проверять нечего: сначала что-нибудь скачай") + "\n\n" + styleHelp.Render("esc в меню")
+	}
+	var out strings.Builder
+	news := 0
+	for _, report := range m.reports {
+		name := report.Title.Name
+		if len([]rune(name)) > 44 {
+			name = string([]rune(name)[:43]) + "…"
+		}
+		if report.HasNews() {
+			news++
+			out.WriteString(styleOK.Render("● ") + name + "\n  " + styleMuted.Render(report.Summary()) + "\n")
+			continue
+		}
+		out.WriteString(styleMuted.Render("· "+name+" - "+report.Summary()) + "\n")
+	}
+	out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("проверено: %d, с новым: %d", len(m.reports), news)))
+	out.WriteString("\n" + styleHelp.Render("esc в меню · скачать новый том: add --all"))
+	return out.String()
+}
+
+func (m *Model) viewInfo() string {
+	rows := [][2]string{
+		{"папка проекта", m.app.Config.ProjectDir},
+		{"конфиг", m.app.Config.ConfigPath()},
+		{"state.json", m.app.Config.StatePath()},
+		{"куки", m.app.Config.CookiesPath()},
+		{"книги", m.app.Config.OutPath()},
+	}
+	var out strings.Builder
+	out.WriteString(styleAccent.Render("папка проекта") + "\n\n")
+	for _, row := range rows {
+		out.WriteString(styleMuted.Render(fmt.Sprintf("%-14s", row[0])) + " " + row[1] + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("state.json правится руками: том считается скачанным по записи в нём"))
+	out.WriteString("\n" + styleHelp.Render("esc в меню"))
+	return out.String()
+}
+
+func (m *Model) viewCookies() string {
+	var out strings.Builder
+	out.WriteString(styleAccent.Render("куки по источникам") + "\n\n")
+	for i, info := range m.cookies {
+		line := fmt.Sprintf("%-10s %-18s ", info.Label, info.Host)
+		if info.Cookies > 0 {
+			line += styleOK.Render(fmt.Sprintf("%d шт", info.Cookies))
+		} else {
+			line += styleWarn.Render("нет")
+		}
+		if i == m.cursor {
+			line = stylePick.Render(" " + line + " ")
+		}
+		out.WriteString(line + "\n")
+	}
+	out.WriteString("\n" + styleMuted.Render("файлы: "+m.app.Config.CookiesPath()))
+	out.WriteString("\n" + styleHelp.Render("enter вставить строку Cookie · d удалить · esc в меню"))
+	return out.String()
+}
+
+func (m *Model) viewCookieInput() string {
+	title := fmt.Sprintf("куки для %s (%s)", m.app.Registry.Label(m.inputFor), m.app.Registry.Host(m.inputFor))
+	return styleAccent.Render(title) + "\n\n" + m.input.View() +
+		"\n\n" + styleMuted.Render("строка из DevTools: скопируй значение заголовка Cookie или сам заголовок") +
+		"\n" + styleMuted.Render("можно вставить и cookies.txt из экспорта браузера") +
+		"\n\n" + styleHelp.Render("enter сохранить · esc отмена")
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────────────────────
+
+func totalVolumes(a *app.App) int {
+	total := 0
+	for _, title := range a.State.Titles {
+		total += len(title.Volumes)
+	}
+	return total
+}
+
+func countChapters(volumes []build.Volume) int {
+	total := 0
+	for _, volume := range volumes {
+		total += len(volume.Chapters)
+	}
+	return total
+}
+
+func progressBar(done, total, width int) string {
+	if total <= 0 {
+		return styleMuted.Render(strings.Repeat("░", width))
+	}
+	filled := done * width / total
+	if filled > width {
+		filled = width
+	}
+	return styleOK.Render(strings.Repeat("█", filled)) + styleMuted.Render(strings.Repeat("░", width-filled))
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

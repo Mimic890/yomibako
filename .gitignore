@@ -2,29 +2,29 @@
 .idea/
 .vscode/
 
-# Node
+# Node (старый JS-модуль в plugins/)
 node_modules/
 
-# Не коммитить локальные секреты и данные BookOrbit
+# Секреты
 .env
 .env.local
 *.secret
 
+# Go
+/yomibako
+
+# Локальная папка проекта: конфиг, прогресс, куки и книги
+/config.yml
+/state.json
+/cookies/
+/books/
+
 # Сгенерированные книги и временные проверки
 tmp/
 *.epub
-
-# OS/editor
-.DS_Store
-
-# Тестовый вывод
+out/
 *.test
 *.out
 
-# Go
-/yomibako
-/out/
-
-# Локальный конфиг с токеном
-/yomibako.yml
-/yomibako.yaml
+# OS/editor
+.DS_Store

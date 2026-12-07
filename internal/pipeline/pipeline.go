@@ -1,6 +1,5 @@
-// Package pipeline turns selected chapters or volumes into files: it builds each one, writes it
-// either to an output directory or straight into the BookOrbit dock, waits for the import when
-// asked, and records the result in the database.
+// Package pipeline turns selected volumes into files: it builds each one and writes it into the
+// title folder. What was built is reported back to the caller, which records it in the state file.
 package pipeline
 
 import (
@@ -14,29 +13,22 @@ import (
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/logx"
 	"github.com/Mimic890/yomibako/internal/source"
-	"github.com/Mimic890/yomibako/internal/store"
 )
 
 // Options describes one run.
 type Options struct {
 	Source  source.Source
-	Store   *store.Store
 	Title   source.Title
-	TitleID int64
 	Volumes []build.Volume // volumes to build, both EPUB and CBZ
 	Covers  map[string]string
-	// CoverPaths point at local cover files for volumes the source has no cover for.
-	CoverPaths map[string]string
 	// Layout is how the title is split into files: single, volumes or chapters.
 	Layout string
 	// Format is the file format to write: epub or cbz.
 	Format        string
-	Dock          string
 	OutDir        string
 	IncludeImages bool
-	WaitForDock   bool
 	Progress      func(format string, args ...any)
-	// OnVolume reports a finished file, so a queue can show how far a title has got.
+	// OnVolume reports a finished file, so a progress view can show how far the title has got.
 	OnVolume func(done, total int, result Result)
 	// OnChapter reports the chapter being built inside the current volume.
 	OnChapter func(done, total int)
@@ -45,18 +37,18 @@ type Options struct {
 // Result is one written file.
 type Result struct {
 	Label    string
+	Number   int
 	Chapters int
 	Pages    int
 	Path     string
 	Size     int
-	Imported bool
 	Warnings []string
 	Duration time.Duration
 }
 
-// units turns the selected volumes into the units that become files: the layout decides whether a
+// Units turns the selected volumes into the units that become files: the layout decides whether a
 // volume, a chapter or the whole title is one file.
-func units(opts Options) []build.Volume {
+func Units(opts Options) []build.Volume {
 	switch opts.Layout {
 	case build.LayoutSingle:
 		all := make([]source.Chapter, 0, 256)
@@ -81,14 +73,6 @@ func units(opts Options) []build.Volume {
 	}
 }
 
-// unitName is the file name of a unit, without the extension.
-func unitName(opts Options, volume build.Volume) string {
-	if opts.Layout == build.LayoutSingle {
-		return SafeName(opts.Title.Title)
-	}
-	return DockFileName(opts.Title.Title, build.Display(volume))
-}
-
 // Run builds everything selected, one file at a time.
 func Run(ctx context.Context, opts Options) ([]Result, error) {
 	if opts.Source.Kind() == source.KindManga {
@@ -107,7 +91,7 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 		progress = func(string, ...any) {}
 	}
 
-	planned := units(opts)
+	planned := Units(opts)
 	results := make([]Result, 0, len(planned))
 	for _, volume := range planned {
 		if err := ctx.Err(); err != nil {
@@ -133,45 +117,18 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 			return results, fmt.Errorf("%s: %w", build.Display(volume), err)
 		}
 
-		dirName := VolumeDirName(volume)
-		if opts.Layout == build.LayoutSingle {
-			// One file for the whole title: the folder would repeat the title otherwise.
-			dirName = "single"
-		}
-		path, err := writeFile(opts, unitName(opts, volume)+".epub", dirName, "book.epub", built.Bytes)
+		path, err := writeFile(opts, volume, "epub", built.Bytes)
 		if err != nil {
 			return results, err
 		}
 
-		imported := false
-		if opts.Dock != "" && !opts.WaitForDock {
-			logx.Infof("%s: лежит в book-dock, ждёт подтверждения", build.Display(volume))
-		}
-		if opts.Dock != "" && opts.WaitForDock {
-			if err := WaitForDock(ctx, path); err != nil {
-				return results, err
-			}
-			imported = true
-		}
-
-		if opts.Store != nil {
-			if err := record(ctx, opts.Store, opts.TitleID, store.Volume{
-				Label:    volume.Label,
-				Number:   volume.Number,
-				Chapters: len(volume.Chapters),
-				Format:   "epub",
-			}, path, len(built.Bytes), imported); err != nil {
-				return results, err
-			}
-		}
-
-		logx.Infof("%s: готово, %s, %s", build.Display(volume), humanSize(len(built.Bytes)), time.Since(started).Round(time.Second))
+		logx.Infof("%s: готово, %s, %s", build.Display(volume), HumanSize(len(built.Bytes)), time.Since(started).Round(time.Second))
 		results = append(results, Result{
-			Label:    build.Display(volume),
+			Label:    volume.Label,
+			Number:   volume.Number,
 			Chapters: len(volume.Chapters),
 			Path:     path,
 			Size:     len(built.Bytes),
-			Imported: imported,
 			Warnings: built.Warnings,
 			Duration: time.Since(started),
 		})
@@ -196,7 +153,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 	if format == "" {
 		format = build.FormatCBZ
 	}
-	planned := units(opts)
+	planned := Units(opts)
 	results := make([]Result, 0, len(planned))
 	for _, volume := range planned {
 		if err := ctx.Err(); err != nil {
@@ -206,12 +163,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 		label := build.Display(volume)
 		logx.Infof("%s: сборка, глав %d", label, len(volume.Chapters))
 
-		dirName := VolumeDirName(volume)
-		if opts.Layout == build.LayoutSingle {
-			// One file for the whole title: the folder repeats the title otherwise.
-			dirName = "single"
-		}
-		path, err := targetPath(opts, unitName(opts, volume)+"."+format, dirName, "book."+format)
+		path, err := targetPath(opts, volume, format)
 		if err != nil {
 			return results, err
 		}
@@ -229,36 +181,14 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 			return results, fmt.Errorf("%s: %w", label, err)
 		}
 
-		imported := false
-		if opts.Dock != "" && !opts.WaitForDock {
-			logx.Infof("%s: лежит в book-dock, ждёт подтверждения", label)
-		}
-		if opts.Dock != "" && opts.WaitForDock {
-			if err := WaitForDock(ctx, path); err != nil {
-				return results, err
-			}
-			imported = true
-		}
-
-		if opts.Store != nil {
-			if err := record(ctx, opts.Store, opts.TitleID, store.Volume{
-				Label:    volume.Label,
-				Number:   volume.Number,
-				Chapters: len(volume.Chapters),
-				Format:   format,
-			}, path, int(built.Size), imported); err != nil {
-				return results, err
-			}
-		}
-
-		logx.Infof("%s: готово, глав %d, страниц %d, %s", label, built.Chapters, built.Pages, humanSize(int(built.Size)))
+		logx.Infof("%s: готово, глав %d, страниц %d, %s", label, built.Chapters, built.Pages, HumanSize(int(built.Size)))
 		results = append(results, Result{
-			Label:    label,
+			Label:    volume.Label,
+			Number:   volume.Number,
 			Chapters: built.Chapters,
 			Pages:    built.Pages,
 			Path:     path,
 			Size:     int(built.Size),
-			Imported: imported,
 			Duration: time.Since(started),
 		})
 		if opts.OnVolume != nil {
@@ -268,23 +198,27 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 	return results, nil
 }
 
-// targetPath decides where a file goes and creates the folder.
-func targetPath(opts Options, dockName, dirName, fileName string) (string, error) {
-	if opts.Dock != "" {
-		if err := os.MkdirAll(opts.Dock, 0o755); err != nil {
-			return "", err
-		}
-		return filepath.Join(opts.Dock, dockName), nil
-	}
-	dir := filepath.Join(opts.OutDir, SafeName(opts.Title.Title), dirName)
+// TitleDir is the folder a title is written into.
+func TitleDir(opts Options) string {
+	return filepath.Join(opts.OutDir, SafeName(opts.Title.Title))
+}
+
+// targetPath decides where a file goes and creates the folders. A title owns one folder: the whole
+// book, one file per volume or one file per chapter all live in it.
+func targetPath(opts Options, volume build.Volume, format string) (string, error) {
+	dir := TitleDir(opts)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, fileName), nil
+	name := SafeName(opts.Title.Title) + "." + format
+	if opts.Layout != build.LayoutSingle {
+		name = VolumeDirName(volume) + "." + format
+	}
+	return filepath.Join(dir, name), nil
 }
 
-func writeFile(opts Options, dockName, dirName, fileName string, data []byte) (string, error) {
-	path, err := targetPath(opts, dockName, dirName, fileName)
+func writeFile(opts Options, volume build.Volume, format string, data []byte) (string, error) {
+	path, err := targetPath(opts, volume, format)
 	if err != nil {
 		return "", err
 	}
@@ -292,56 +226,6 @@ func writeFile(opts Options, dockName, dirName, fileName string, data []byte) (s
 		return "", err
 	}
 	return path, nil
-}
-
-func record(ctx context.Context, st *store.Store, titleID int64, volume store.Volume, path string, size int, imported bool) error {
-	status := store.StatusBuilt
-	var importedAt *time.Time
-	if imported {
-		status = store.StatusImported
-		nowValue := time.Now()
-		importedAt = &nowValue
-	}
-	volume.TitleID = titleID
-	volume.Status = status
-	volume.FilePath = path
-	volume.SizeBytes = int64(size)
-	volume.BuiltAt = time.Now()
-	volume.ImportedAt = importedAt
-	return st.RecordVolume(ctx, volume)
-}
-
-// WaitForDock blocks until BookOrbit has taken the file out of the dock, which is what happens
-// when it is ingested and finalized.
-func WaitForDock(ctx context.Context, path string) error {
-	deadline := time.Now().Add(10 * time.Minute)
-	for {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("файл всё ещё в book-dock через 10 минут: %s", path)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
-// DockFileName is the name a file gets inside the dock, without the extension. BookOrbit reads the
-// real metadata from the file itself; the name only has to be unique and readable.
-func DockFileName(title, label string) string {
-	return fmt.Sprintf("%s - %s", SafeName(title), label)
-}
-
-// ChapterLabel is the human-readable name of a manga chapter.
-func ChapterLabel(chapter source.Chapter) string {
-	if chapter.Number != "" {
-		return "Глава " + chapter.Number
-	}
-	return fmt.Sprintf("Глава %g", chapter.Index)
 }
 
 // VolumeDirName is the folder name of a volume in the output directory.
@@ -369,7 +253,8 @@ func SafeName(value string) string {
 	return strings.TrimRight(name, ". ")
 }
 
-func humanSize(bytes int) string {
+// HumanSize renders a byte count for messages.
+func HumanSize(bytes int) string {
 	const unit = 1024
 	if bytes < unit {
 		return fmt.Sprintf("%d Б", bytes)

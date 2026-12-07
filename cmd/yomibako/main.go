@@ -1,50 +1,54 @@
-// Command yomibako downloads light novels from a source and writes them as EPUB volumes.
+// Command yomibako downloads titles from book sites into EPUB and CBZ files.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"net/url"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
+	"github.com/Mimic890/yomibako/internal/app"
 	"github.com/Mimic890/yomibako/internal/build"
+	"github.com/Mimic890/yomibako/internal/check"
 	"github.com/Mimic890/yomibako/internal/config"
-	"github.com/Mimic890/yomibako/internal/cookies"
 	"github.com/Mimic890/yomibako/internal/logx"
 	"github.com/Mimic890/yomibako/internal/pipeline"
-	"github.com/Mimic890/yomibako/internal/source"
-	"github.com/Mimic890/yomibako/internal/sources"
-	"github.com/Mimic890/yomibako/internal/sources/ranobelib"
-	"github.com/Mimic890/yomibako/internal/store"
+	"github.com/Mimic890/yomibako/internal/state"
+	"github.com/Mimic890/yomibako/internal/tui"
 	"github.com/Mimic890/yomibako/internal/version"
 )
 
-const usage = `yomibako - загрузка тайтлов в EPUB и CBZ
+const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
 
-Использование:
-  yomibako info <ссылка>
-  yomibako volumes <ссылка>
-  yomibako add <ссылка> [--volume 1,2 | --all] [--out DIR] [--dock DIR] [--wait]
-  yomibako list
-  yomibako check
-  yomibako sync
-  yomibako bot
+  yomibako add <ссылка> [--volumes 1-5 | --all] [--layout volumes|chapters|single]
+                        [--format epub|cbz] [--force] [--no-images]
+  yomibako volumes <ссылка>        тома тайтла и что уже скачано
+  yomibako list [--json]           что отслеживается и сколько скачано
+  yomibako new [--json] [--source ИМЯ]
+                                   проверить, вышли ли новые главы
+  yomibako cookie [list]           куки по источникам
+  yomibako cookie set <источник> [--text "a=b; c=d" | --file PATH]
+  yomibako cookie rm <источник>
+  yomibako forget <ссылка>         убрать тайтл из state.json, файлы не трогать
+  yomibako init                    создать папку проекта
+  yomibako config                  путь к конфигу и его содержимое
   yomibako version
 
-Флаги:
-  -c, --config PATH   файл конфигурации (по умолчанию yomibako.yml)
-      --cookies PATH  cookies.txt из браузера (куки всех источников в одном файле)
-  -o, --out DIR       куда складывать EPUB (по умолчанию из конфига)
-      --no-images     не встраивать иллюстрации
-      --limit N       ограничить число глав в томе (для проверки)
+Без команды открывается интерактивное меню.
+
+Флаг:
+  -C, --dir DIR   папка проекта (по умолчанию $YOMIBAKO_HOME или ~/yomibako)
+
+Папка проекта: config.yml, state.json, cookies/, books/.
 `
 
 func main() {
@@ -56,8 +60,11 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		fmt.Print(usage)
-		return nil
+		return runMenu(nil)
+	}
+	if strings.HasPrefix(args[0], "-") && args[0] != "-h" && args[0] != "--help" && args[0] != "-v" && args[0] != "--version" {
+		// `yomibako -C dir` opens the menu for that project directory.
+		return runMenu(args)
 	}
 
 	command := args[0]
@@ -70,350 +77,65 @@ func run(args []string) error {
 	case "version", "-v", "--version":
 		fmt.Println(version.Version)
 		return nil
-	case "info":
-		return runInfo(rest)
-	case "volumes":
-		return runVolumes(rest)
-	case "add":
+	case "init":
+		return runInit(rest)
+	case "add", "get", "download":
 		return runAdd(rest)
-	case "list":
+	case "volumes", "vol":
+		return runVolumes(rest)
+	case "list", "ls":
 		return runList(rest)
-	case "check":
-		return runCheck(rest)
-	case "sync":
-		return runSync(rest)
-	case "bot":
-		return runBot(rest)
+	case "new", "check":
+		return runNew(rest)
+	case "cookie", "cookies":
+		return runCookie(rest)
+	case "forget", "rm":
+		return runForget(rest)
+	case "config", "cfg":
+		return runConfig(rest)
+	case "menu", "tui":
+		return runMenu(rest)
 	default:
 		return fmt.Errorf("неизвестная команда %q (см. yomibako help)", command)
 	}
 }
 
-// ── Shared plumbing ──────────────────────────────────────────────────────────────────────────────
+// ── shared plumbing ──────────────────────────────────────────────────────────────────────────────
 
-type common struct {
-	configPath string
-	outDir     string
-	noImages   bool
-	token      string
-	cookies    string
-	dock       string
-	wait       bool
+// options are the flags every command understands.
+type options struct {
+	dir string
 }
 
-func (c *common) register(fs *flag.FlagSet) {
-	fs.StringVar(&c.configPath, "config", "", "файл конфигурации")
-	fs.StringVar(&c.configPath, "c", "", "файл конфигурации")
-	fs.StringVar(&c.outDir, "out", "", "куда складывать EPUB")
-	fs.StringVar(&c.outDir, "o", "", "куда складывать EPUB")
-	fs.BoolVar(&c.noImages, "no-images", false, "не встраивать иллюстрации")
-	fs.StringVar(&c.token, "token", "", "access token RanobeLib")
-	fs.StringVar(&c.cookies, "cookies", "", "файл cookies.txt из браузера")
-	fs.StringVar(&c.dock, "dock", "", "папка book-dock BookOrbit")
-	fs.BoolVar(&c.wait, "wait", false, "дождаться автофинализации (если она включена в BookOrbit)")
+func (o *options) register(fs *flag.FlagSet) {
+	fs.StringVar(&o.dir, "dir", "", "папка проекта")
+	fs.StringVar(&o.dir, "C", "", "папка проекта")
 }
 
-func (c *common) load() (config.Config, *sources.Registry, error) {
-	cfg, err := config.Load(c.configPath)
+// open loads the project directory and puts logging in line with the config.
+func (o *options) open() (*app.App, error) {
+	a, err := app.Open(o.dir)
 	if err != nil {
-		return cfg, nil, err
+		return nil, err
 	}
-	if c.outDir != "" {
-		cfg.OutputDir = c.outDir
+	level := a.Config.LogLevel
+	if level == "" || level == "info" {
+		// The command line prints its own progress; only warnings and errors are worth the noise.
+		level = "warn"
 	}
-	if c.noImages {
-		disabled := false
-		cfg.IncludeImages = &disabled
-	}
-	if c.dock != "" {
-		cfg.BookDock = c.dock
-	}
-	if err := logx.SetLevel(cfg.LogLevel); err != nil {
-		return cfg, nil, err
-	}
-
-	if c.token != "" {
-		cfg.Auth.Token = c.token
-	}
-	// A token saved from the bot wins over the config file.
-	if st, err := store.Open(cfg.Database); err == nil {
-		if saved, ok, err := st.Setting(context.Background(), "ranobelib_token"); err == nil && ok {
-			cfg.Auth.Token = saved
-		}
-		st.Close()
-	}
-
-	cookiesFile := cfg.Auth.CookiesFile
-	if c.cookies != "" {
-		cookiesFile = c.cookies
-	}
-
-	registry := sources.New(cfg)
-	if cookiesFile != "" {
-		jar, err := cookies.Load(cookiesFile)
-		if err != nil {
-			return cfg, nil, err
-		}
-		logx.Infof("куки прочитаны: %d доменов", len(jar))
-		registry.SetCookies(jar)
-	}
-	return cfg, registry, nil
+	_ = logx.SetLevel(level)
+	return a, nil
 }
 
-func contextWithSignals() (context.Context, context.CancelFunc) {
+// commandContext is cancelled on Ctrl+C, which stops a long download cleanly.
+func commandContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
-// ── info ────────────────────────────────────────────────────────────────────────────────────────
-
-func runInfo(args []string) error {
-	fs := flag.NewFlagSet("info", flag.ContinueOnError)
-	var c common
-	c.register(fs)
-	if err := fs.Parse(reorderArgs(args)); err != nil {
-		return err
-	}
-	if fs.NArg() == 0 {
-		return errors.New("нужна полная ссылка на тайтл")
-	}
-	_, registry, err := c.load()
-	if err != nil {
-		return err
-	}
-	src, slug, err := resolveLink(registry, fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	ctx, cancel := contextWithSignals()
-	defer cancel()
-
-	title, err := src.Title(ctx, slug)
-	if err != nil {
-		return err
-	}
-	fmt.Println(title.Title)
-	if len(title.AlternativeTitles) > 0 {
-		fmt.Println("  также:", strings.Join(title.AlternativeTitles, ", "))
-	}
-	if len(title.Authors) > 0 {
-		fmt.Println("  автор:", strings.Join(title.Authors, ", "))
-	}
-	if title.Status != "" || title.Type != "" {
-		fmt.Printf("  %s · %s\n", title.Type, title.Status)
-	}
-	if len(title.Genres) > 0 {
-		fmt.Println("  жанры:", strings.Join(title.Genres, ", "))
-	}
-	if title.Description != "" {
-		fmt.Println()
-		fmt.Println(title.Description)
-	}
-	fmt.Println()
-	fmt.Println("  источник:", title.SourceURL)
-	return nil
-}
-
-// ── volumes ─────────────────────────────────────────────────────────────────────────────────────
-
-func runVolumes(args []string) error {
-	fs := flag.NewFlagSet("volumes", flag.ContinueOnError)
-	var c common
-	c.register(fs)
-	if err := fs.Parse(reorderArgs(args)); err != nil {
-		return err
-	}
-	if fs.NArg() == 0 {
-		return errors.New("нужна полная ссылка на тайтл")
-	}
-	_, registry, err := c.load()
-	if err != nil {
-		return err
-	}
-	src, slug, err := resolveLink(registry, fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	ctx, cancel := contextWithSignals()
-	defer cancel()
-
-	title, err := src.Title(ctx, slug)
-	if err != nil {
-		return err
-	}
-	chapters, err := src.Chapters(ctx, title.Slug)
-	if err != nil {
-		return err
-	}
-	volumes, err := build.PlanVolumes(src.Kind(), chapters)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("%s\nглав: %d, томов: %d\n\n", title.Title, len(chapters), len(volumes))
-	for _, volume := range volumes {
-		fmt.Printf("%-10s %3d глав  (%s ... %s)\n",
-			build.VolumeTitle(volume.Label), len(volume.Chapters),
-			volume.Chapters[0].DisplayTitle, volume.Chapters[len(volume.Chapters)-1].DisplayTitle)
-	}
-	return nil
-}
-
-// ── add ─────────────────────────────────────────────────────────────────────────────────────────
-
-func runAdd(args []string) error {
-	fs := flag.NewFlagSet("add", flag.ContinueOnError)
-	var c common
-	c.register(fs)
-	volumeList := fs.String("volume", "", "номера томов через запятую")
-	all := fs.Bool("all", false, "все тома или главы")
-	limit := fs.Int("limit", 0, "ограничить число глав в томе")
-	layout := fs.String("layout", build.LayoutVolumes, "раскладка: single, volumes или chapters")
-	fileFormat := fs.String("format", "", "формат файла: epub или cbz")
-	if err := fs.Parse(reorderArgs(args)); err != nil {
-		return err
-	}
-	if fs.NArg() == 0 {
-		return errors.New("нужна полная ссылка на тайтл")
-	}
-	cfg, registry, err := c.load()
-	if err != nil {
-		return err
-	}
-	src, slug, err := resolveLink(registry, fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	st, err := openStore(cfg)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
-	ctx, cancel := contextWithSignals()
-	defer cancel()
-
-	title, err := src.Title(ctx, slug)
-	if err != nil {
-		return err
-	}
-	chapters, err := src.Chapters(ctx, title.Slug)
-	if err != nil {
-		return err
-	}
-	volumes, err := build.PlanVolumes(src.Kind(), chapters)
-	if err != nil {
-		return err
-	}
-
-	titleID, err := recordTitle(ctx, st, src, title, len(chapters), len(volumes))
-	if err != nil {
-		return err
-	}
-
-	volumes, err = build.PlanVolumes(src.Kind(), chapters)
-	if err != nil {
-		return err
-	}
-
-	selected, err := selectVolumes(volumes, *volumeList, *all)
-	if err != nil {
-		return err
-	}
-	if err != nil {
-		return err
-	}
-
-	covers := map[string]string{}
-	if coversSource, ok := src.(source.CoverSource); ok {
-		if found, err := coversSource.VolumeCovers(ctx, title.Slug); err == nil {
-			covers = found
-		} else {
-			fmt.Fprintln(os.Stderr, "предупреждение: обложки томов недоступны:", err)
-		}
-	}
-
-	dir := filepath.Join(cfg.OutputDir, pipeline.SafeName(title.Title))
-	if cfg.BookDock != "" {
-		dir = cfg.BookDock
-	}
-	fmt.Printf("%s\n%s\n\n", title.Title, dir)
-
-	for i := range selected {
-		if *limit > 0 && len(selected[i].Chapters) > *limit {
-			selected[i].Chapters = selected[i].Chapters[:*limit]
-		}
-	}
-
-	results, err := pipeline.Run(ctx, pipeline.Options{
-		Source:        src,
-		Layout:        *layout,
-		Format:        *fileFormat,
-		Store:         st,
-		Title:         title,
-		TitleID:       titleID,
-		Volumes:       selected,
-		Covers:        covers,
-		Dock:          cfg.BookDock,
-		OutDir:        cfg.OutputDir,
-		IncludeImages: cfg.ImagesEnabled(),
-		WaitForDock:   c.wait,
-		Progress: func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "  "+format+"\n", args...)
-		},
-	})
-	for _, result := range results {
-		detail := fmt.Sprintf("%d глав", result.Chapters)
-		if result.Pages > 0 {
-			detail = fmt.Sprintf("%d страниц", result.Pages)
-		}
-		fmt.Printf("%s: %s, %s, %s\n", result.Label, detail,
-			humanSize(result.Size), result.Duration.Round(time.Second))
-		for _, warning := range result.Warnings {
-			fmt.Fprintln(os.Stderr, "  предупреждение:", warning)
-		}
-		fmt.Println("  ->", result.Path)
-		if result.Imported {
-			fmt.Println("  BookOrbit забрал файл")
-		}
-	}
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func selectVolumes(volumes []build.Volume, list string, all bool) ([]build.Volume, error) {
-	if all || strings.TrimSpace(list) == "" {
-		return volumes, nil
-	}
-	wanted := make(map[string]struct{})
-	for _, part := range strings.Split(list, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		wanted[part] = struct{}{}
-	}
-	var out []build.Volume
-	for _, volume := range volumes {
-		if _, ok := wanted[volume.Label]; ok {
-			out = append(out, volume)
-		}
-	}
-	if len(out) == 0 {
-		available := make([]string, 0, len(volumes))
-		for _, volume := range volumes {
-			available = append(available, volume.Label)
-		}
-		return nil, fmt.Errorf("тома %q нет, доступны: %s", list, strings.Join(available, ", "))
-	}
-	return out, nil
-}
-
 // reorderArgs moves flags in front of positional arguments. The standard flag package stops at
-// the first non-flag token, so `add "<ссылка>" --all` would otherwise treat "--all" as part of the
-// query.
+// the first non-flag token, so `add "<ссылка>" --all` would otherwise treat "--all" as a value.
 func reorderArgs(args []string) []string {
-	boolean := map[string]bool{"--no-images": true, "--all": true, "-h": true, "--help": true}
+	boolean := map[string]bool{"--no-images": true, "--all": true, "--force": true, "--json": true, "-h": true, "--help": true}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, len(args))
 
@@ -432,47 +154,502 @@ func reorderArgs(args []string) []string {
 	return append(flags, positional...)
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────────────────────────────
+// ── init ────────────────────────────────────────────────────────────────────────────────────────
 
-// parseSlug accepts a bare slug or any RanobeLib URL that contains one.
-func parseSlug(input string) string {
-	input = strings.TrimSpace(input)
-	if !strings.Contains(input, "/") {
-		return input
+func runInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
 	}
-	if parsed, err := url.Parse(input); err == nil && parsed.Path != "" {
-		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
-		for i, part := range parts {
-			if part == "book" && i+1 < len(parts) {
-				return parts[i+1]
+	dir, err := app.Init(o.dir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("папка проекта: %s\n", dir)
+	fmt.Println("дальше: yomibako cookie set ranobelib и yomibako add <ссылка>")
+	return nil
+}
+
+// ── add ─────────────────────────────────────────────────────────────────────────────────────────
+
+func runAdd(args []string) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	volumes := fs.String("volumes", "", "тома: 1-5 или 1,2,7")
+	fs.StringVar(volumes, "v", "", "тома: 1-5 или 1,2,7")
+	all := fs.Bool("all", false, "все тома")
+	layout := fs.String("layout", "", "volumes, chapters или single")
+	fileFormat := fs.String("format", "", "epub или cbz")
+	force := fs.Bool("force", false, "пересобрать уже скачанное")
+	noImages := fs.Bool("no-images", false, "не встраивать иллюстрации")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	link := fs.Arg(0)
+	if link == "" {
+		return errors.New("нужна полная ссылка на тайтл")
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := commandContext()
+	defer cancel()
+
+	fmt.Fprintln(os.Stderr, "читаю тайтл...")
+	started := time.Now()
+	results, err := a.Download(ctx, app.DownloadOptions{
+		Link:     link,
+		Volumes:  splitLabels(*volumes),
+		All:      *all || strings.TrimSpace(*volumes) == "",
+		Layout:   *layout,
+		Format:   *fileFormat,
+		Force:    *force,
+		NoImages: *noImages,
+		Progress: func(format string, formatArgs ...any) {
+			line := fmt.Sprintf(format, formatArgs...)
+			fmt.Fprintf(os.Stderr, "\r\033[K  %s", cut(line, 88))
+		},
+		OnVolume: func(done, total int, result pipeline.Result) {
+			fmt.Fprintf(os.Stderr, "\r\033[K  [%d/%d] %s - %d глав, %s\n",
+				done, total, build.VolumeTitle(result.Label), result.Chapters, pipeline.HumanSize(result.Size))
+		},
+	})
+	fmt.Fprint(os.Stderr, "\r\033[K")
+	if err != nil {
+		return err
+	}
+	if len(results) == 0 {
+		return nil
+	}
+
+	warnings := 0
+	for _, result := range results {
+		warnings += len(result.Warnings)
+	}
+	fmt.Printf("готово: %d файлов за %s\n", len(results), time.Since(started).Round(time.Second))
+	for _, result := range results {
+		fmt.Printf("  %s\n", result.Path)
+	}
+	if warnings > 0 {
+		fmt.Printf("главы без текста: %d (файл собран из остальных)\n", warnings)
+	}
+	return nil
+}
+
+// splitLabels turns "1-5,7" into the pieces the app understands.
+func splitLabels(value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil
+	}
+	return strings.Split(value, ",")
+}
+
+// ── volumes ────────────────────────────────────────────────────────────────────────────────────
+
+func runVolumes(args []string) error {
+	fs := flag.NewFlagSet("volumes", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	link := fs.Arg(0)
+	if link == "" {
+		return errors.New("нужна полная ссылка на тайтл")
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := commandContext()
+	defer cancel()
+
+	src, title, volumes, err := a.Plan(ctx, link)
+	if err != nil {
+		return err
+	}
+
+	recorded := a.State.Find(src.Name(), title.Slug)
+	fmt.Printf("%s · %s\n\n", title.Title, a.Registry.Label(src.Name()))
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ТОМ\tГЛАВ\tСКАЧАНО")
+	for _, volume := range volumes {
+		have := "-"
+		if recorded != nil {
+			if known, ok := recorded.Volume(volume.Label); ok {
+				have = fmt.Sprintf("да, %d глав", known.Chapters)
 			}
 		}
-		return parts[len(parts)-1]
+		fmt.Fprintf(w, "%s\t%d\t%s\n", build.VolumeTitle(volume.Label), len(volume.Chapters), have)
 	}
-	parts := strings.Split(strings.Trim(input, "/"), "/")
-	return parts[len(parts)-1]
+	return w.Flush()
 }
 
-func humanSize(bytes int) string {
-	const unit = 1024
-	if bytes < unit {
-		return strconv.Itoa(bytes) + " Б"
+// ── list ──────────────────────────────────────────────────────────────────────────────────────
+
+func runList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	asJSON := fs.Bool("json", false, "вывести JSON")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
 	}
-	div, exp := int64(unit), 0
-	for n := int64(bytes) / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
+
+	a, err := o.open()
+	if err != nil {
+		return err
 	}
-	return fmt.Sprintf("%.1f %s", float64(bytes)/float64(div), []string{"КБ", "МБ", "ГБ"}[exp])
+	if *asJSON {
+		return writeJSON(a.State)
+	}
+	if len(a.State.Titles) == 0 {
+		fmt.Println("пока ничего не скачано: yomibako add <ссылка>")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ТАЙТЛ\tИСТОЧНИК\tТОМОВ\tГЛАВ\tПОСЛЕДНИЙ")
+	totalVolumes, totalChapters := 0, 0
+	for _, title := range a.State.Titles {
+		chapters := 0
+		last := "-"
+		for _, volume := range title.Volumes {
+			chapters += volume.Chapters
+			last = build.VolumeTitle(volume.Label)
+		}
+		totalVolumes += len(title.Volumes)
+		totalChapters += chapters
+		fmt.Fprintf(w, "%s\t%s\t%d\t%d\t%s\n", title.Name, a.Registry.Label(title.Source), len(title.Volumes), chapters, last)
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	fmt.Printf("\nтайтлов: %d, томов: %d, глав: %d\n", len(a.State.Titles), totalVolumes, totalChapters)
+	return nil
 }
 
-var _ source.Source = (*ranobelib.Source)(nil)
+// ── new ───────────────────────────────────────────────────────────────────────────────────────
 
-// resolveLink turns a link into its source, with a hint when the user typed a slug instead.
-func resolveLink(registry *sources.Registry, input string) (source.Source, string, error) {
-	src, slug, err := registry.Resolve(input)
-	if errors.Is(err, sources.ErrNotURL) {
-		return nil, "", errors.New("нужна полная ссылка на тайтл, например https://ranobelib.me/ru/book/20818--lord-of-the-mysteries")
+func runNew(args []string) error {
+	fs := flag.NewFlagSet("new", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	asJSON := fs.Bool("json", false, "вывести JSON")
+	only := fs.String("source", "", "только один источник")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
 	}
-	return src, slug, err
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	if len(a.State.Titles) == 0 {
+		fmt.Println("пока ничего не отслеживается: yomibako add <ссылка>")
+		return nil
+	}
+
+	ctx, cancel := commandContext()
+	defer cancel()
+
+	selected := make([]state.Title, 0, len(a.State.Titles))
+	for _, title := range a.State.Titles {
+		if *only != "" && title.Source != *only {
+			continue
+		}
+		selected = append(selected, title)
+	}
+
+	reports := make([]check.Report, 0, len(selected))
+	for i, title := range selected {
+		if !*asJSON {
+			fmt.Fprintf(os.Stderr, "\r  проверяю %d/%d: %s", i+1, len(selected), cut(title.Name, 60))
+		}
+		src, ok := a.Registry.ByName(title.Source)
+		if !ok {
+			reports = append(reports, check.Report{Title: title, Err: fmt.Errorf("источник %q не настроен", title.Source)})
+			continue
+		}
+		report := check.Check(ctx, src, title)
+		reports = append(reports, report)
+		if report.Err == nil {
+			if recorded := a.State.Find(title.Source, title.Slug); recorded != nil {
+				recorded.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	if !*asJSON {
+		fmt.Fprint(os.Stderr, "\r\033[K")
+	}
+	_ = a.Save()
+
+	if *asJSON {
+		return writeJSON(newsJSON(reports))
+	}
+
+	news := 0
+	for _, report := range reports {
+		if report.HasNews() {
+			news++
+			fmt.Printf("● %s\n  %s\n", report.Title.Name, report.Summary())
+			continue
+		}
+		fmt.Printf("· %s - %s\n", report.Title.Name, report.Summary())
+	}
+	fmt.Printf("\nпроверено: %d, с новым: %d\n", len(reports), news)
+	return nil
+}
+
+// ── cookie ────────────────────────────────────────────────────────────────────────────────────
+
+func runCookie(args []string) error {
+	action := "list"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "list", "ls", "show":
+			action = "list"
+			args = args[1:]
+		case "set", "add", "update":
+			action = "set"
+			args = args[1:]
+		case "rm", "remove", "clear":
+			action = "rm"
+			args = args[1:]
+		}
+	}
+
+	fs := flag.NewFlagSet("cookie", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	text := fs.String("text", "", "строка Cookie: a=b; c=d")
+	file := fs.String("file", "", "cookies.txt (Netscape) или файл с одной строкой")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+
+	switch action {
+	case "list":
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "ИСТОЧНИК\tХОСТ\tКУКИ\tФАЙЛ")
+		for _, info := range a.Cookies() {
+			have := "-"
+			if info.Cookies > 0 {
+				have = fmt.Sprintf("%d", info.Cookies)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", info.Label, info.Host, have, info.File)
+		}
+		return w.Flush()
+
+	case "rm":
+		name := fs.Arg(0)
+		if name == "" {
+			return errors.New("укажи источник: yomibako cookie rm comx")
+		}
+		if err := a.ClearCookie(name); err != nil {
+			return err
+		}
+		fmt.Printf("куки %s удалены\n", a.Registry.Label(name))
+		return nil
+
+	case "set":
+		name := fs.Arg(0)
+		if name == "" {
+			return errors.New("укажи источник: yomibako cookie set ranobelib")
+		}
+		var body []byte
+		switch {
+		case *text != "":
+			body = []byte(*text)
+		case *file != "":
+			body, err = os.ReadFile(*file)
+			if err != nil {
+				return err
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "вставь строку Cookie для %s и нажми Ctrl+D:\n", a.Registry.Label(name))
+			body, err = io.ReadAll(os.Stdin)
+			if err != nil {
+				return err
+			}
+		}
+		count, err := a.SetCookie(name, body)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("куки %s обновлены: %d штук, файл %s\n", a.Registry.Label(name), count, a.Config.CookieFile(name))
+		return nil
+	}
+	return nil
+}
+
+// ── forget / config ───────────────────────────────────────────────────────────────────────────
+
+func runForget(args []string) error {
+	fs := flag.NewFlagSet("forget", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	yes := fs.Bool("yes", false, "не спрашивать")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	link := fs.Arg(0)
+	if link == "" {
+		return errors.New("нужна ссылка или имя тайтла")
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+
+	var target *state.Title
+	if src, slug, err := a.Registry.Resolve(link); err == nil {
+		target = a.State.Find(src.Name(), slug)
+	}
+	if target == nil {
+		for i := range a.State.Titles {
+			if strings.EqualFold(a.State.Titles[i].Name, link) {
+				target = &a.State.Titles[i]
+				break
+			}
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("не нашёл %q в state.json", link)
+	}
+	if !*yes {
+		fmt.Printf("убрать из state.json: %s (%s)? Файлы останутся. [y/N] ", target.Name, target.Slug)
+		answer := ""
+		_, _ = fmt.Scanln(&answer)
+		if strings.ToLower(strings.TrimSpace(answer)) != "y" {
+			fmt.Println("отменено")
+			return nil
+		}
+	}
+	name := target.Name
+	a.Forget(target.Source, target.Slug)
+	if err := a.Save(); err != nil {
+		return err
+	}
+	fmt.Printf("убрано: %s\n", name)
+	return nil
+}
+
+func runConfig(args []string) error {
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	path := a.Config.ConfigPath()
+	fmt.Printf("%s\n\n", path)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Println("(файла нет, работают умолчания)")
+	} else {
+		fmt.Print(string(body))
+		if !strings.HasSuffix(string(body), "\n") {
+			fmt.Println()
+		}
+	}
+	fmt.Printf("\nвыход: %s\nstate: %s\nкуки: %s\n", a.Config.OutPath(), a.Config.StatePath(), a.Config.CookiesPath())
+	return nil
+}
+
+// ── menu ──────────────────────────────────────────────────────────────────────────────────────
+
+func runMenu(args []string) error {
+	fs := flag.NewFlagSet("menu", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+	home, err := config.Home(o.dir)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(home, config.ConfigFile)); os.IsNotExist(err) {
+		if _, err := app.Init(home); err != nil {
+			return err
+		}
+	}
+	return tui.Run(home)
+}
+
+// ── helpers ───────────────────────────────────────────────────────────────────────────────────
+
+func writeJSON(value any) error {
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	encoder.SetEscapeHTML(false)
+	return encoder.Encode(value)
+}
+
+// cut shortens a line for a single-line progress view.
+func cut(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit-1]) + "…"
+}
+
+// newJSON is the machine-readable form of a report: the source object itself cannot be marshalled,
+// and labels are what a script needs.
+type newJSON struct {
+	Title  string   `json:"title"`
+	Source string   `json:"source"`
+	Slug   string   `json:"slug"`
+	New    []string `json:"new_volumes"`
+	Grown  []grown  `json:"grown_volumes"`
+	Error  string   `json:"error,omitempty"`
+}
+
+type grown struct {
+	Label string `json:"label"`
+	Have  int    `json:"have"`
+	Site  int    `json:"site"`
+}
+
+func newsJSON(reports []check.Report) []newJSON {
+	out := make([]newJSON, 0, len(reports))
+	for _, report := range reports {
+		item := newJSON{
+			Title:  report.Title.Name,
+			Source: report.Title.Source,
+			Slug:   report.Title.Slug,
+			New:    []string{},
+			Grown:  []grown{},
+		}
+		if report.Err != nil {
+			item.Error = report.Err.Error()
+		}
+		for _, volume := range report.New {
+			item.New = append(item.New, volume.Label)
+		}
+		for _, update := range report.Updated {
+			item.Grown = append(item.Grown, grown{Label: update.Label, Have: update.Have, Site: update.Site})
+		}
+		out = append(out, item)
+	}
+	return out
 }

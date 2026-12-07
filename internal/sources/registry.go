@@ -27,6 +27,7 @@ type Registry struct {
 	byHost map[string]string
 	order  []string
 	host   map[string]string
+	hosts  map[string][]string
 	label  map[string]string
 }
 
@@ -36,12 +37,13 @@ func New(cfg config.Config) *Registry {
 		byName: make(map[string]source.Source),
 		byHost: make(map[string]string),
 		host:   make(map[string]string),
+		hosts:  make(map[string][]string),
 		label:  make(map[string]string),
 	}
 
 	novel := ranobelib.New()
 	applyClient(novel.Client, cfg)
-	registry.add(novel, "RanobeLib", "ranobelib.me")
+	registry.add(novel, "RanobeLib", "ranobelib.me", "api.cdnlibs.org")
 
 	hub := ranobehub.New()
 	applyWeb(&hub.Client.UserAgent, &hub.Client.Interval, cfg)
@@ -53,7 +55,7 @@ func New(cfg config.Config) *Registry {
 
 	manga := mangalib.New()
 	applyClient(manga.Client, cfg)
-	registry.add(manga, "MangaLib", "mangalib.me")
+	registry.add(manga, "MangaLib", "mangalib.me", "api.cdnlibs.org")
 
 	comxSource := comx.New()
 	applyWeb(&comxSource.Client.UserAgent, &comxSource.Client.Interval, cfg)
@@ -61,7 +63,7 @@ func New(cfg config.Config) *Registry {
 
 	hentai := mangalib.NewHentaiLib()
 	applyClient(hentai.Client, cfg)
-	registry.add(hentai, "HentaiLib", "hentailib.me")
+	registry.add(hentai, "HentaiLib", "hentailib.me", "api.cdnlibs.org")
 
 	return registry
 }
@@ -95,6 +97,7 @@ func (r *Registry) add(src source.Source, label string, hosts ...string) {
 	r.order = append(r.order, src.Name())
 	r.label[src.Name()] = label
 	r.host[src.Name()] = hosts[0]
+	r.hosts[src.Name()] = hosts
 	for _, host := range hosts {
 		r.byHost[host] = src.Name()
 	}
@@ -141,6 +144,26 @@ func (r *Registry) Label(name string) string {
 
 // Host returns the main host of a source, for messages.
 func (r *Registry) Host(name string) string { return r.host[name] }
+
+// Hosts returns every host a source talks to, including the API host, so an exported cookies.txt
+// can be reduced to the cookies that belong to it.
+func (r *Registry) Hosts(name string) []string {
+	if hosts, ok := r.hosts[name]; ok {
+		return hosts
+	}
+	return nil
+}
+
+// SetSourceCookies gives one source its Cookie header and leaves the others alone.
+func (r *Registry) SetSourceCookies(name, header string) {
+	src, ok := r.byName[name]
+	if !ok {
+		return
+	}
+	if setter, ok := src.(interface{ SetCookies(string) }); ok {
+		setter.SetCookies(header)
+	}
+}
 
 // SetCookies gives every source the cookies that belong to its host.
 func (r *Registry) SetCookies(jar cookies.Jar) {

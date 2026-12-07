@@ -21,21 +21,18 @@ func testVolumes() []build.Volume {
 
 func TestUnitsSingleFile(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes(), Layout: build.LayoutSingle}
-	units := units(opts)
+	units := Units(opts)
 	if len(units) != 1 {
 		t.Fatalf("expected one unit, got %d", len(units))
 	}
 	if len(units[0].Chapters) != 3 {
 		t.Fatalf("expected every chapter in the single file, got %d", len(units[0].Chapters))
 	}
-	if name := unitName(opts, units[0]); name != "Икс" {
-		t.Fatalf("unexpected file name: %q", name)
-	}
 }
 
 func TestUnitsPerChapter(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes(), Layout: build.LayoutChapters}
-	units := units(opts)
+	units := Units(opts)
 	if len(units) != 3 {
 		t.Fatalf("expected one unit per chapter, got %d", len(units))
 	}
@@ -47,17 +44,17 @@ func TestUnitsPerChapter(t *testing.T) {
 		labels[unit.Label] = true
 	}
 	if len(labels) != 3 {
-		t.Fatalf("chapter units share a label, the database would merge them: %v", labels)
+		t.Fatalf("chapter units share a label, they would overwrite each other: %v", labels)
 	}
 }
 
 func TestUnitsPerVolume(t *testing.T) {
 	opts := Options{Title: source.Title{Title: "Икс"}, Volumes: testVolumes()}
-	units := units(opts)
+	units := Units(opts)
 	if len(units) != 2 {
 		t.Fatalf("expected one unit per volume, got %d", len(units))
 	}
-	if name := unitName(opts, units[0]); name != "Икс - Том 1" {
-		t.Fatalf("unexpected file name: %q", name)
+	if got := VolumeDirName(units[0]); got != "Том 01" {
+		t.Fatalf("unexpected folder name: %q", got)
 	}
 }
