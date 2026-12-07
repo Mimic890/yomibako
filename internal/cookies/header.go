@@ -3,7 +3,6 @@ package cookies
 import (
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 )
 
@@ -85,28 +84,9 @@ func cutPrefixFold(value, prefix string) (string, bool) {
 func headerFor(jar Jar, hosts ...string) string {
 	pairs := make(map[string]string)
 	for _, host := range hosts {
-		header := jar.For(host)
-		if header == "" {
-			continue
-		}
-		for _, part := range strings.Split(header, "; ") {
-			name, value, ok := strings.Cut(part, "=")
-			if !ok || strings.TrimSpace(name) == "" {
-				continue
-			}
-			pairs[strings.TrimSpace(name)] = value
-		}
+		collect(pairs, jar.For(host))
 	}
-	names := make([]string, 0, len(pairs))
-	for name := range pairs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	parts := make([]string, 0, len(names))
-	for _, name := range names {
-		parts = append(parts, name+"="+pairs[name])
-	}
-	return strings.Join(parts, "; ")
+	return joinPairs(pairs)
 }
 
 // SaveHeader normalizes a pasted header and writes it to the source's cookie file. The file holds

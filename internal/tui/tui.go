@@ -67,7 +67,7 @@ var menu = []menuItem{
 	{"Скачать по ссылке", "вставь ссылку на тайтл и выбери тома"},
 	{"Мои тайтлы", "что уже скачано и куда"},
 	{"Проверить новые главы", "спросить сайты по записям в state.json"},
-	{"Куки", "вставить строку Cookie или cookies.txt"},
+	{"Куки", "любые файлы в cookies/: строка Cookie или экспорт"},
 	{"Папка проекта", "где лежат конфиг, state и файлы"},
 	{"Выход", ""},
 }
@@ -427,6 +427,11 @@ func (m *Model) keyCookies(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.cookies = m.app.Cookies()
 			m.status = "куки " + m.app.Registry.Label(name) + " удалены"
+			for _, info := range m.cookies {
+				if info.Name == name && info.Cookies > 0 {
+					m.status = "файл источника удалён, но куки " + info.Label + " ещё берутся из других файлов папки"
+				}
+			}
 		}
 	case "enter":
 		if len(m.cookies) > 0 {

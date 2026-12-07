@@ -443,15 +443,25 @@ func runCookie(args []string) error {
 	switch action {
 	case "list":
 		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "ИСТОЧНИК\tХОСТ\tКУКИ\tФАЙЛ")
+		fmt.Fprintln(w, "ИСТОЧНИК	ХОСТ	КУКИ")
 		for _, info := range a.Cookies() {
 			have := "-"
 			if info.Cookies > 0 {
 				have = fmt.Sprintf("%d", info.Cookies)
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", info.Label, info.Host, have, info.File)
+			fmt.Fprintf(w, "%s	%s	%s\n", info.Label, info.Host, have)
 		}
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		fmt.Printf("\nпапка: %s\n", a.Config.CookiesPath())
+		files := a.CookieFiles()
+		if len(files) == 0 {
+			fmt.Println("файлов нет: положи что угодно в папку или сделай yomibako cookie set <источник>")
+			return nil
+		}
+		fmt.Printf("читается: %s\n", strings.Join(files, ", "))
+		return nil
 
 	case "rm":
 		name := fs.Arg(0)

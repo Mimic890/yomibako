@@ -44,11 +44,11 @@ func Open(dir string) (*App, error) {
 	}
 
 	registry := sources.New(cfg)
+	application := &App{Config: cfg, Registry: registry, State: st}
 	for _, src := range registry.All() {
-		header := cookies.LoadHeader(cfg.CookieFile(src.Name()))
-		registry.SetSourceCookies(src.Name(), header)
+		registry.SetSourceCookies(src.Name(), application.sourceHeader(src.Name()))
 	}
-	return &App{Config: cfg, Registry: registry, State: st}, nil
+	return application, nil
 }
 
 // Save writes the state file.
@@ -364,18 +364,18 @@ type CookieInfo struct {
 	Names   []string
 }
 
-// Cookies lists the sources with the cookies they have.
+// Cookies lists the sources with the cookies they have. Cookies come from every file of the folder,
+// not from one file per source: the utility reads whatever is there.
 func (a *App) Cookies() []CookieInfo {
 	infos := make([]CookieInfo, 0, 8)
 	for _, src := range a.Registry.All() {
-		file := a.Config.CookieFile(src.Name())
-		header := cookies.LoadHeader(file)
+		header := a.sourceHeader(src.Name())
 		count, names := cookies.Summary(header)
 		infos = append(infos, CookieInfo{
 			Name:    src.Name(),
 			Label:   a.Registry.Label(src.Name()),
 			Host:    a.Registry.Host(src.Name()),
-			File:    file,
+			File:    a.Config.CookieFile(src.Name()),
 			Cookies: count,
 			Names:   names,
 		})
@@ -383,31 +383,108 @@ func (a *App) Cookies() []CookieInfo {
 	return infos
 }
 
-// SetCookie normalizes a pasted header or an exported cookies.txt and stores it for one source.
+// SetCookie normalizes a pasted header or an exported cookies.txt and stores it in the folder. The
+// file is named after the source, but nothing depends on that: every file of the folder is read.
 func (a *App) SetCookie(name string, body []byte) (int, error) {
 	if _, ok := a.Registry.ByName(name); !ok {
 		return 0, fmt.Errorf("неизвестный источник %q", name)
 	}
-	file := a.Config.CookieFile(name)
-	header, err := cookies.SaveHeader(file, body, a.Registry.Hosts(name))
-	if err != nil {
+	if _, err := cookies.SaveHeader(a.Config.CookieFile(name), body, a.Registry.Hosts(name)); err != nil {
 		return 0, err
 	}
+	header := a.cookieHeader(name)
 	a.Registry.SetSourceCookies(name, header)
 	count, _ := cookies.Summary(header)
 	return count, nil
 }
 
-// ClearCookie removes the cookies of one source.
+// cookieHeader is what the source gets after the whole folder has been read.
+func (a *App) cookieHeader(name string) string { return a.sourceHeader(name) }
+
+// sourceHeader is the Cookie header one source gets: the cookies of its hosts from a browser
+// export, plus the files without domains that belong to it by name or to no source at all.
+func (a *App) sourceHeader(name string) string {
+	dir := cookies.LoadDir(a.Config.CookiesPath())
+	parts := []string{dir.HostHeader(a.Registry.Hosts(name))}
+	for _, file := range dir.RawFiles() {
+		if owner := a.cookieFileOwner(file.Name); owner == "" || owner == name {
+			parts = append(parts, file.Header)
+		}
+	}
+	return cookies.Combine(parts...)
+}
+
+// cookieFileOwner reads a file name: "com-x.txt" belongs to Com-X, while "cookies.txt" belongs to
+// nobody and therefore applies to every source.
+func (a *App) cookieFileOwner(file string) string {
+	base := cookieTag(file)
+	if base == "" {
+		return ""
+	}
+	for _, src := range a.Registry.All() {
+		for _, tag := range a.cookieTags(src.Name()) {
+			if base == tag || strings.Contains(base, tag) || (len(base) >= 4 && strings.Contains(tag, base)) {
+				return src.Name()
+			}
+		}
+	}
+	return ""
+}
+
+// cookieTags are the names a file may carry to belong to a source: the source name, its host and
+// the first label of the host.
+func (a *App) cookieTags(name string) []string {
+	tags := []string{cookieTag(name)}
+	host := a.Registry.Host(name)
+	if host != "" {
+		tags = append(tags, cookieTag(host))
+		if first := strings.Split(host, ".")[0]; first != "" {
+			tags = append(tags, cookieTag(first))
+		}
+	}
+	out := tags[:0]
+	for _, tag := range tags {
+		if tag != "" {
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+// cookieTag turns a file name or host into a comparable tag: lower case, no extension, letters and
+// digits only.
+func cookieTag(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = filepath.Base(value)
+	value = strings.TrimSuffix(value, filepath.Ext(value))
+	var out strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r >= 'а' && r <= 'я', r == 'ё':
+			out.WriteRune(r)
+		default:
+			out.WriteRune('-')
+		}
+	}
+	return strings.Trim(out.String(), "-")
+}
+
+// CookieFiles lists the files of the cookies folder, whatever they are called.
+func (a *App) CookieFiles() []string {
+	return cookies.LoadDir(a.Config.CookiesPath()).Files()
+}
+
+// ClearCookie removes the cookies of one source: its own file goes away, and whatever other files
+// in the folder still match the source are applied instead.
 func (a *App) ClearCookie(name string) error {
 	if _, ok := a.Registry.ByName(name); !ok {
 		return fmt.Errorf("неизвестный источник %q", name)
 	}
-	a.Registry.SetSourceCookies(name, "")
 	err := os.Remove(a.Config.CookieFile(name))
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	a.Registry.SetSourceCookies(name, a.cookieHeader(name))
 	return nil
 }
 

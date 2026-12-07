@@ -96,7 +96,7 @@ func (s *Source) Pages(ctx context.Context, slug string, chapter source.Chapter)
 		// without a session, which is the usual case for 18+ titles.
 		var apiErr *ranobelib.Error
 		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
-			return nil, fmt.Errorf("глава %s: сайт не отдаёт страницы без входа - положи куки от %s в cookies.txt (%w)",
+			return nil, fmt.Errorf("глава %s: сайт не отдаёт страницы без входа - положи куки от %s в папку cookies/ (%w)",
 				chapter.DisplayTitle, strings.TrimPrefix(s.Client.SiteBase, "https://"), err)
 		}
 		return nil, err

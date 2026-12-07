@@ -18,7 +18,7 @@ import (
 )
 
 // ErrGuard is returned when the site answers with its JavaScript challenge instead of the page.
-var ErrGuard = fmt.Errorf("com-x: сайт просит пройти проверку браузера - нужны свежие куки с com-x.life в cookies.txt")
+var ErrGuard = fmt.Errorf("com-x: сайт просит пройти проверку браузера - положи свежие куки с com-x.life в папку cookies/")
 
 // Client talks to com-x.life.
 type Client struct {
