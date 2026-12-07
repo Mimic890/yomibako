@@ -5,9 +5,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -15,12 +17,15 @@ import (
 
 // File names inside the project directory.
 const (
-	ConfigFile  = "config.yml"
-	StateFile   = "state.json"
-	CookiesDir  = "cookies"
-	DefaultOut  = "books"
-	DefaultHome = "yomibako"
+	ConfigFile = "config.yml"
+	StateFile  = "state.json"
+	CookiesDir = "cookies"
+	DefaultOut = "books"
 )
+
+// ErrNoProject is returned when no project directory is found: the utility never invents one
+// somewhere in the home folder, the user runs init where the project belongs.
+var ErrNoProject = errors.New("нет папки проекта (config.yml/state.json) здесь или выше: yomibako init")
 
 // Config is the on-disk configuration. Every field has a working default, so an empty file is a
 // valid configuration.
@@ -66,20 +71,58 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 // MarshalYAML implements yaml.Marshaler.
 func (d Duration) MarshalYAML() (any, error) { return time.Duration(d).String(), nil }
 
-// Home returns the project directory: the one given, else $YOMIBAKO_HOME, else ~/yomibako.
-func Home(given string) (string, error) {
+// Dir resolves the directory a command works in: the one given, else $YOMIBAKO_HOME, else the
+// current one. It does not look for a project, which init needs.
+func Dir(given string) (string, error) {
 	dir := given
 	if dir == "" {
 		dir = os.Getenv("YOMIBAKO_HOME")
 	}
 	if dir == "" {
-		home, err := os.UserHomeDir()
+		cwd, err := os.Getwd()
 		if err != nil {
 			return "", err
 		}
-		dir = filepath.Join(home, DefaultHome)
+		return cwd, nil
 	}
 	return filepath.Abs(dir)
+}
+
+// Home finds the project directory: the one given, else $YOMIBAKO_HOME, else the closest directory
+// at or above the current one that already holds a project. Nothing is searched in the home folder:
+// running a command in a directory without a project is an error, not a reason to create one there.
+func Home(given string) (string, error) {
+	if given != "" {
+		return filepath.Abs(given)
+	}
+	if env := strings.TrimSpace(os.Getenv("YOMIBAKO_HOME")); env != "" {
+		return filepath.Abs(env)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	dir := cwd
+	for {
+		if IsProject(dir) {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ErrNoProject
+		}
+		dir = parent
+	}
+}
+
+// IsProject reports whether a directory holds a project.
+func IsProject(dir string) bool {
+	for _, name := range []string{ConfigFile, StateFile} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // Default returns the built-in configuration for a project directory.

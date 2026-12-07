@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -46,9 +45,10 @@ const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
 Без команды открывается интерактивное меню.
 
 Флаг:
-  -C, --dir DIR   папка проекта (по умолчанию $YOMIBAKO_HOME или ~/yomibako)
+  -C, --dir DIR   папка проекта (по умолчанию текущая; ищется вверх, как у git)
 
 Папка проекта: config.yml, state.json, cookies/, books/.
+"yomibako init" создаёт их в текущей папке, без -C.
 `
 
 func main() {
@@ -586,11 +586,6 @@ func runMenu(args []string) error {
 	home, err := config.Home(o.dir)
 	if err != nil {
 		return err
-	}
-	if _, err := os.Stat(filepath.Join(home, config.ConfigFile)); os.IsNotExist(err) {
-		if _, err := app.Init(home); err != nil {
-			return err
-		}
 	}
 	return tui.Run(home)
 }

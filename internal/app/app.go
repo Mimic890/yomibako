@@ -56,7 +56,7 @@ func (a *App) Save() error { return a.State.Save(a.Config.StatePath()) }
 
 // Init creates the project directory with an example config, a cookies folder and an empty state.
 func Init(dir string) (string, error) {
-	home, err := config.Home(dir)
+	home, err := config.Dir(dir)
 	if err != nil {
 		return "", err
 	}
