@@ -59,6 +59,7 @@ const (
 	screenAdded
 	screenLayout
 	screenFormat
+	screenSync
 )
 
 type menuItem struct {
@@ -71,6 +72,7 @@ var menu = []menuItem{
 	{"Скачать тайтл", "выбрать тома, раскладку и формат"},
 	{"Мои тайтлы", "что уже скачано и куда"},
 	{"Проверить новые главы", "спросить сайты по записям в state.json"},
+	{"Синхронизация", "сайт, state.json и файлы на диске"},
 	{"Куки", "любые файлы в cookies/: строка Cookie или экспорт"},
 	{"Папка проекта", "где лежат конфиг, state и файлы"},
 	{"Выход", ""},
@@ -101,6 +103,7 @@ type downloadMsg struct {
 	dur     time.Duration
 }
 type checkMsg struct{ reports []check.Report }
+type syncMsg struct{ reports []app.SyncTitle }
 type addedMsg struct {
 	info app.Info
 	err  error
@@ -151,6 +154,7 @@ type Model struct {
 	results []pipeline.Result
 	dur     time.Duration
 	reports []check.Report
+	syncs   []app.SyncTitle
 	cookies []app.CookieInfo
 
 	err     error
@@ -241,6 +245,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.reports = msg.reports
 		m.screen = screenCheck
 		return m, nil
+	case syncMsg:
+		m.busy = false
+		m.syncs = msg.reports
+		m.screen = screenSync
+		return m, nil
 	case cookieSavedMsg:
 		m.busy = false
 		if msg.err != nil {
@@ -277,6 +286,8 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyLayout(key)
 	case screenFormat:
 		return m.keyFormat(key)
+	case screenSync:
+		return m.keySync(key)
 	case screenProgress:
 		if key.String() == "esc" && m.cancel != nil {
 			m.cancel()
@@ -340,11 +351,15 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 		m.screen = screenCheck
 		return m, m.startCheck()
 	case 4:
+		m.busy = true
+		m.screen = screenSync
+		return m, m.startSync()
+	case 5:
 		m.cookies = m.app.Cookies()
 		m.screen = screenCookies
 		m.cursor = 0
 		return m, nil
-	case 5:
+	case 6:
 		m.screen = screenInfo
 		return m, nil
 	default:
@@ -504,6 +519,30 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// keySync handles the sync screen: f fixes what it found, esc goes back.
+func (m *Model) keySync(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc", "q", "enter":
+		m.screen = screenMenu
+		m.status = ""
+	case "f":
+		fixed := 0
+		for i := range m.syncs {
+			if m.syncs[i].HasWork() {
+				m.app.Apply(m.syncs[i])
+				fixed++
+			}
+		}
+		if fixed > 0 {
+			m.status = fmt.Sprintf("починил тайтлов: %d", fixed)
+			m.busy = true
+			return m, m.startSync()
+		}
+		m.status = "чинить нечего"
+	}
+	return m, nil
+}
+
 func (m *Model) keyCookies(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key.String() {
 	case "esc", "q":
@@ -641,6 +680,16 @@ func (m *Model) startCheck() tea.Cmd {
 	}
 }
 
+// startSync compares the site, the state file and the disk for every title.
+func (m *Model) startSync() tea.Cmd {
+	a := m.app
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		return syncMsg{reports: a.Sync(ctx)}
+	}
+}
+
 func (m *Model) saveCookie(name string, body []byte) tea.Cmd {
 	a := m.app
 	return func() tea.Msg {
@@ -680,6 +729,8 @@ func (m *Model) View() string {
 		body = m.viewLayout()
 	case screenFormat:
 		body = m.viewFormat()
+	case screenSync:
+		body = m.viewSync()
 	}
 
 	if m.err != nil {
@@ -900,6 +951,50 @@ func (m *Model) viewFormat() string {
 		out.WriteString(line + "\n")
 	}
 	out.WriteString("\n" + styleHelp.Render("enter скачать · esc к раскладке"))
+	return out.String()
+}
+
+func (m *Model) viewSync() string {
+	if m.busy {
+		return m.spinner.View() + " сверяю сайт, state.json и файлы на диске..."
+	}
+	if len(m.syncs) == 0 {
+		return styleMuted.Render("сверять нечего: сначала добавь тайтл") + "\n\n" + styleHelp.Render("esc в меню")
+	}
+	var out strings.Builder
+	broken := 0
+	for _, report := range m.syncs {
+		name := report.Title.Name
+		if len([]rune(name)) > 40 {
+			name = string([]rune(name)[:39]) + "…"
+		}
+		if report.Clean() {
+			out.WriteString(styleOK.Render("✓ ") + name + "\n")
+			continue
+		}
+		broken++
+		out.WriteString(styleWarn.Render("! ") + name + "\n")
+		if report.Err != nil {
+			out.WriteString(styleMuted.Render("   сайт недоступен: "+report.Err.Error()) + "\n")
+		}
+		line := fmt.Sprintf("   сайт: %d томов · база: %d файлов · диск: %d из %d",
+			len(report.Site), report.Recorded, report.OnDisk, report.Recorded)
+		out.WriteString(styleMuted.Render(line) + "\n")
+		if len(report.Missing) > 0 {
+			out.WriteString(styleErr.Render(fmt.Sprintf("   файлов нет: %d", len(report.Missing))) + "\n")
+		}
+		if len(report.Adoptable) > 0 {
+			out.WriteString(styleMuted.Render(fmt.Sprintf("   на диске, но не в базе: %d файлов", len(report.Adoptable))) + "\n")
+		}
+		if len(report.New) > 0 {
+			out.WriteString(styleMuted.Render(fmt.Sprintf("   новых томов на сайте: %d", len(report.New))) + "\n")
+		}
+		if len(report.Grown) > 0 {
+			out.WriteString(styleMuted.Render(fmt.Sprintf("   выросших томов: %d", len(report.Grown))) + "\n")
+		}
+	}
+	out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("тайтлов: %d, расходятся: %d", len(m.syncs), broken)))
+	out.WriteString("\n" + styleHelp.Render("f починить · esc в меню"))
 	return out.String()
 }
 

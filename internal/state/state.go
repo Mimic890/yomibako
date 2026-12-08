@@ -186,6 +186,18 @@ func (t *Title) Downloaded(volumeLabel string) (int, bool) {
 	return total, found
 }
 
+// RemoveVolume forgets one downloaded file.
+func (t *Title) RemoveVolume(label string) {
+	out := make([]Volume, 0, len(t.Volumes))
+	for _, volume := range t.Volumes {
+		if volume.Label == label {
+			continue
+		}
+		out = append(out, volume)
+	}
+	t.Volumes = out
+}
+
 // Pending removes every recorded volume whose label is not among the ones actually on disk. It is
 // how a volume deleted from the folder stops being reported as downloaded.
 func (t *Title) Pending(keep map[string]bool) []string {

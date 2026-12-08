@@ -30,19 +30,24 @@ import (
 
 const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
 
-  yomibako add <ссылка> [--volumes 1-5 | --all] [--layout volumes|chapters|single]
-                        [--format epub|cbz] [--force] [--no-images]
-  yomibako volumes <ссылка>        тома тайтла и что уже скачано
+  yomibako add <ссылка>            карточка в state.json, без скачивания
+  yomibako get <ссылка|имя> [--volumes 1-5 | --all] [--layout L] [--format F]
+                            [--force] [--no-images] [--yes]
+                                   скачать тома (спросит раскладку и формат)
+  yomibako volumes <ссылка|имя>    тома тайтла и что уже скачано
   yomibako list [--json]           что отслеживается и сколько скачано
   yomibako new [--json] [--source ИМЯ]
                                    проверить, вышли ли новые главы
+  yomibako sync [--fix] [--json]   сверить сайт, state.json и файлы на диске
   yomibako cookie [list]           куки по источникам
   yomibako cookie set <источник> [--text "a=b; c=d" | --file PATH]
   yomibako cookie rm <источник>
-  yomibako forget <ссылка>         убрать тайтл из state.json, файлы не трогать
+  yomibako forget <ссылка|имя>     убрать тайтл из state.json, файлы не трогать
   yomibako init                    создать папку проекта
   yomibako config                  путь к конфигу и его содержимое
   yomibako version
+
+Раскладки: volumes, volume-folder, chapters, volume-chapters, single.
 
 Без команды открывается интерактивное меню.
 
@@ -91,6 +96,8 @@ func run(args []string) error {
 		return runList(rest)
 	case "new", "check":
 		return runNew(rest)
+	case "sync":
+		return runSync(rest)
 	case "cookie", "cookies":
 		return runCookie(rest)
 	case "forget", "rm":
@@ -567,8 +574,135 @@ func runNew(args []string) error {
 	return nil
 }
 
-// ── cookie ────────────────────────────────────────────────────────────────────────────────────
+// ── sync ──────────────────────────────────────────────────────────────────────────────────────
 
+// runSync compares every tracked title with the site and with the disk. --fix drops records whose
+// files are gone and adopts files that are clearly a volume of the title.
+func runSync(args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	fix := fs.Bool("fix", false, "починить: убрать записи без файлов, принять файлы, которых нет в базе")
+	asJSON := fs.Bool("json", false, "вывести JSON")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	if len(a.State.Titles) == 0 {
+		fmt.Println("пока ничего не отслеживается: yomibako add <ссылка>")
+		return nil
+	}
+
+	ctx, cancel := commandContext()
+	defer cancel()
+
+	reports := a.Sync(ctx)
+	if *asJSON {
+		return writeJSON(reports)
+	}
+
+	broken, fixed := 0, 0
+	for i, report := range reports {
+		if !*asJSON {
+			fmt.Fprintf(os.Stderr, "\r  сверяю %d/%d: %s", i+1, len(reports), cut(report.Title.Name, 60))
+		}
+		if !report.Clean() {
+			broken++
+		}
+		if *fix && report.HasWork() {
+			a.Apply(report)
+			fixed++
+		}
+	}
+	fmt.Fprint(os.Stderr, "\r\033[K")
+
+	for _, report := range reports {
+		printSync(a, report)
+	}
+	fmt.Printf("тайтлов: %d, расходятся: %d", len(reports), broken)
+	if *fix {
+		fmt.Printf(", починил: %d", fixed)
+	}
+	fmt.Println()
+	if !*fix && broken > 0 {
+		fmt.Println("починить: yomibako sync --fix")
+	}
+	return nil
+}
+
+// printSync renders one title: what the site has, what the state claims and what the disk holds.
+func printSync(a *app.App, report app.SyncTitle) {
+	title := report.Title
+	fmt.Printf("\n%s · %s\n", title.Name, a.Registry.Label(title.Source))
+	if report.Err != nil {
+		fmt.Printf("  сайт: недоступен (%v)\n", report.Err)
+	} else {
+		fmt.Printf("  сайт:  %d томов, %d глав\n", len(report.Site), report.SiteChapters)
+	}
+	recordedChapters := 0
+	for _, volume := range title.Volumes {
+		if volume.Chapters > 0 {
+			recordedChapters += volume.Chapters
+		} else {
+			recordedChapters++
+		}
+	}
+	fmt.Printf("  база:  %d файлов, %d глав (%s)\n", report.Recorded, recordedChapters, title.Layout)
+	fmt.Printf("  диск:  %d из %d записанных файлов на месте\n", report.OnDisk, report.Recorded)
+
+	if len(report.Missing) > 0 {
+		fmt.Printf("  файлов нет: %s\n", joinVolumes(report.Missing))
+	}
+	if len(report.Adoptable) > 0 {
+		parts := make([]string, 0, len(report.Adoptable))
+		for _, volume := range report.Adoptable {
+			parts = append(parts, fmt.Sprintf("%s (%d глав)", build.VolumeTitle(volume.Label), volume.Chapters))
+		}
+		fmt.Printf("  на диске, но не в базе: %s\n", strings.Join(parts, ", "))
+	}
+	if len(report.Orphans) > 0 {
+		fmt.Printf("  лишние файлы: %s\n", strings.Join(report.Orphans, ", "))
+	}
+	if len(report.New) > 0 {
+		fmt.Printf("  на сайте новое: %d томов (%s)\n", len(report.New), volumeLabels(report.New))
+	}
+	for _, update := range report.Grown {
+		fmt.Printf("  вырос: %s (%d → %d глав)\n", build.VolumeTitle(update.Label), update.Have, update.Site)
+	}
+	if report.Clean() {
+		fmt.Println("  всё сходится")
+	}
+}
+
+func joinVolumes(volumes []state.Volume) string {
+	parts := make([]string, 0, len(volumes))
+	for i, volume := range volumes {
+		if i == 8 {
+			parts = append(parts, "…")
+			break
+		}
+		parts = append(parts, build.VolumeTitle(volume.Label))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func volumeLabels(volumes []build.Volume) string {
+	parts := make([]string, 0, len(volumes))
+	for i, volume := range volumes {
+		if i == 8 {
+			parts = append(parts, "…")
+			break
+		}
+		parts = append(parts, volume.Label)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// ── cookie ────────────────────────────────────────────────────────────────────────────────────
 func runCookie(args []string) error {
 	action := "list"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
