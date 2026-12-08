@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +42,8 @@ const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
   yomibako new [--json] [--source ИМЯ]
                                    проверить, вышли ли новые главы
   yomibako sync [--fix] [--json]   сверить сайт, state.json и файлы на диске
+  yomibako upgrade [--check] [--ref main]
+                                   пересобрать и поставить свежий бинарник
   yomibako cookie [list]           куки по источникам
   yomibako cookie set <источник> [--text "a=b; c=d" | --file PATH]
   yomibako cookie rm <источник>
@@ -98,6 +103,8 @@ func run(args []string) error {
 		return runNew(rest)
 	case "sync":
 		return runSync(rest)
+	case "upgrade", "update", "self-update":
+		return runUpgrade(rest)
 	case "cookie", "cookies":
 		return runCookie(rest)
 	case "forget", "rm":
@@ -741,6 +748,53 @@ func volumeLabels(volumes []build.Volume) string {
 		parts = append(parts, volume.Label)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// ── upgrade ───────────────────────────────────────────────────────────────────────────────────
+
+// runUpgrade rebuilds the utility from the repository and puts the fresh binary where the current
+// one lies, so updating is one word instead of a go install line with a proxy override.
+func runUpgrade(args []string) error {
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	checkOnly := fs.Bool("check", false, "только показать, что стоит сейчас")
+	ref := fs.String("ref", "main", "что ставить: main или тег")
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	exe, _ = filepath.EvalSymlinks(exe)
+	current := version.Version
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		current += " (" + info.Main.Version + ")"
+	}
+	fmt.Printf("бинарник: %s\nсейчас:   %s\n", exe, current)
+	if *checkOnly {
+		return nil
+	}
+
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		return errors.New("нужен Go в PATH: go install github.com/Mimic890/yomibako/cmd/yomibako@" + *ref)
+	}
+
+	fmt.Printf("ставлю %s...\n", *ref)
+	command := exec.Command(goTool, "install", "github.com/Mimic890/yomibako/cmd/yomibako@"+*ref)
+	// The module proxy caches "latest" for a while, so the git source is asked directly: otherwise an
+	// update right after a push silently installs the previous commit.
+	command.Env = append(os.Environ(), "GOBIN="+filepath.Dir(exe), "GOPROXY=direct")
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+	if err := command.Run(); err != nil {
+		return fmt.Errorf("не поставилось (%w): проверь, что %s доступна на запись", err, filepath.Dir(exe))
+	}
+	fmt.Println("готово:", exe)
+	return nil
 }
 
 // ── cookie ────────────────────────────────────────────────────────────────────────────────────
