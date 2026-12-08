@@ -327,6 +327,14 @@ func runGet(args []string) error {
 			}
 		}
 	}
+	if *yes {
+		if chosenLayout == "" {
+			chosenLayout = firstNonEmpty(tracked.Layout, app.DefaultLayout(kind))
+		}
+		if chosenFormat == "" {
+			chosenFormat = firstNonEmpty(tracked.Format, app.DefaultFormat(kind))
+		}
+	}
 	if chosenLayout == "" || chosenFormat == "" {
 		return errors.New("нужно указать --layout и --format (в неинтерактивном режиме спрашивать некого)")
 	}
@@ -424,6 +432,16 @@ func interactive() bool {
 		return false
 	}
 	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// firstNonEmpty returns the first value that is not blank.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // splitLabels turns "1-5,7" into the pieces the app understands.
