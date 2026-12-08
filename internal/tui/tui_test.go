@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/Mimic890/yomibako/internal/app"
 	"github.com/Mimic890/yomibako/internal/build"
+	"github.com/Mimic890/yomibako/internal/pipeline"
 	"github.com/Mimic890/yomibako/internal/source"
 	"github.com/Mimic890/yomibako/internal/state"
 )
@@ -146,7 +149,18 @@ func TestPendingSkipsRecordedVolumes(t *testing.T) {
 		Name:   model.title.Title,
 		Kind:   string(model.src.Kind()),
 	})
-	entry.SetVolume(state.Volume{Label: "1", Chapters: 4})
+	entry.SetVolume(state.Volume{Label: "1", Chapters: 4, File: "Том 01.epub"})
+	// A record alone is not "built": the file has to be on the disk as well.
+	if labels, _ := model.pending(); len(labels) != 2 {
+		t.Fatalf("pending is %v without the file, want both volumes", labels)
+	}
+	dir := filepath.Join(model.app.Config.OutPath(), pipeline.SafeName(model.title.Title))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Том 01.epub"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	labels, chapters = model.pending()
 	if len(labels) != 1 || labels[0] != "2" || chapters != 4 {
