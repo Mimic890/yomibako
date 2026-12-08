@@ -90,12 +90,26 @@ yomibako volumes <ссылка|имя>   # тома и что уже скача�
 yomibako list [--json]
 yomibako new [--json] [--source mangalib]   # вышли ли новые главы
 yomibako sync [--fix] [--json]              # сайт ↔ state.json ↔ диск
+yomibako upgrade [--check]                  # пересобрать и заменить бинарник
 yomibako cookie [list|set|rm]
 yomibako forget <ссылка|имя>
 ```
 
 Без аргументов открывается меню: «Добавить тайтл», «Скачать тайтл» (тома → раскладка → формат →
 прогресс), «Мои тайтлы», проверка новых глав, синхронизация, куки, пути проекта.
+
+## Обновление
+
+```bash
+yomibako upgrade           # пересобрать main и заменить текущий бинарник
+yomibako upgrade --check   # что стоит сейчас
+yomibako upgrade --ref 0.1.33
+```
+
+`upgrade` запускает `go install github.com/Mimic890/yomibako/cmd/yomibako@main` с `GOBIN` в папке
+текущего бинарника и `GOPROXY=direct` (через прокси можно получить закэшированный HEAD и поставить
+предыдущий коммит). Нужен Go в `PATH` и право записи в папку бинарника - `sudo` не нужен, если
+`yomibako` лежит в `~/.local/bin` или `~/go/bin`.
 
 ## Синхронизация
 
