@@ -29,6 +29,8 @@ type VolumeOptions struct {
 	Format string
 	// OnChapter reports the chapter being built, so a queue can show progress inside a volume.
 	OnChapter func(done, total int)
+	// OnBytes reports how much a chapter weighed, so the screen can show a download rate.
+	OnBytes func(bytes int)
 }
 
 // VolumeResult is a written file.
@@ -90,6 +92,13 @@ func BuildComicVolume(ctx context.Context, opts VolumeOptions) (VolumeResult, er
 		pages, err := opts.Source.Pages(ctx, opts.Title.Slug, chapter)
 		if err != nil {
 			return VolumeResult{}, fmt.Errorf("%s: %w", chapter.DisplayTitle, err)
+		}
+		if opts.OnBytes != nil {
+			weighed := 0
+			for _, page := range pages {
+				weighed += len(page.Bytes)
+			}
+			opts.OnBytes(weighed)
 		}
 		if len(pages) > 0 {
 			sections = append(sections, comicSection{Title: chapter.DisplayTitle, Pages: pages})

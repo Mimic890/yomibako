@@ -37,6 +37,8 @@ type Options struct {
 	OnChapter func(done, total int)
 	// OnUnit reports the file that is being built right now, before its first chapter is fetched.
 	OnUnit func(index, total int, volume build.Volume)
+	// OnBytes reports how much a chapter weighed, so a progress view can show a download rate.
+	OnBytes func(bytes int)
 }
 
 // Result is one written file.
@@ -133,6 +135,7 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 			IncludeImages: opts.IncludeImages,
 			Progress:      progress,
 			OnChapter:     opts.OnChapter,
+			OnBytes:       opts.OnBytes,
 		})
 		if err != nil {
 			return results, fmt.Errorf("%s: %w", build.Display(volume), err)
@@ -201,6 +204,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 			Progress:  progress,
 			Format:    format,
 			OnChapter: opts.OnChapter,
+			OnBytes:   opts.OnBytes,
 		})
 		if err != nil {
 			return results, fmt.Errorf("%s: %w", label, err)

@@ -117,11 +117,15 @@ func TestProgressShowsSpeedAndEstimate(t *testing.T) {
 	model.chapters, model.allChapters = 10, 20
 	model.chaptersDone, model.totalChaps = 30, 50
 	model.startedAt = time.Now().Add(-2 * time.Minute)
+	model.bytes = 512 << 10
 	model.width, model.height = 100, 32
 
 	frame := model.View()
 	if !strings.Contains(frame, "глав/мин") {
 		t.Fatalf("no speed in the frame:\n%s", frame)
+	}
+	if !strings.Contains(frame, "КБ/с") {
+		t.Fatalf("no download rate in the frame:\n%s", frame)
 	}
 	if !strings.Contains(frame, "осталось") {
 		t.Fatalf("no estimate in the frame:\n%s", frame)

@@ -166,6 +166,8 @@ type chapterMsg struct {
 	text  string
 }
 
+type bytesMsg struct{ bytes int }
+
 type fileMsg struct {
 	done   int
 	total  int
@@ -234,6 +236,7 @@ type Model struct {
 	allChapters  int
 	chaptersDone int
 	totalChaps   int
+	bytes        int64
 	currentText  string
 	logLines     []string
 
@@ -321,6 +324,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chapters = 0
 		m.currentText = ""
 		m.sink.addf("%s: главы %d", msg.label, msg.chapters)
+		return m, m.wait()
+	case bytesMsg:
+		m.bytes += int64(msg.bytes)
 		return m, m.wait()
 	case chapterMsg:
 		m.chapters = msg.done
@@ -621,6 +627,7 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.chapters, m.allChapters = 0, 0
 		m.chaptersDone = 0
 		m.totalChaps = chapters
+		m.bytes = 0
 		m.unitLabel = ""
 		m.currentText = ""
 		m.startedAt = time.Now()
@@ -812,6 +819,12 @@ func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
 			default:
 			}
 		},
+		OnBytes: func(bytes int) {
+			select {
+			case channel <- bytesMsg{bytes: bytes}:
+			default:
+			}
+		},
 		OnUnit: func(index, total int, volume build.Volume) {
 			select {
 			case channel <- unitMsg{index: index, total: total, label: build.Display(volume), chapters: len(volume.Chapters)}:
@@ -919,12 +932,9 @@ func panel(title, body string, width, height int) string {
 	}
 	var out strings.Builder
 	out.WriteString(styleBorder.Render("╭"))
-	styled := head
-	if title != "" {
-		styled = "─ " + styleTitle.Render(title) + " "
-		if ansi.StringWidth(head) > inner-1 {
-			styled = styleBorder.Render(head)
-		}
+	styled := styleBorder.Render(head)
+	if title != "" && ansi.StringWidth(head) <= inner-1 {
+		styled = styleBorder.Render("─ ") + styleTitle.Render(title) + styleBorder.Render(" ")
 	}
 	out.WriteString(styled)
 	out.WriteString(styleBorder.Render(strings.Repeat("─", max(0, inner-ansi.StringWidth(styled)))))
@@ -1241,7 +1251,7 @@ func (m *Model) viewProgress(width, height int) string {
 
 	speed := "скорость: считаю..."
 	if rate := m.speed(); rate > 0 {
-		speed = fmt.Sprintf("скорость: %.1f глав/мин", rate)
+		speed = fmt.Sprintf("скорость: %s/с · %.1f глав/мин", pipeline.HumanSize(int(m.byteRate())), rate)
 		if eta, ok := m.eta(); ok {
 			speed += fmt.Sprintf(" · осталось ~%s", humanDuration(eta))
 		}
@@ -1545,6 +1555,18 @@ func (m *Model) speed() float64 {
 		return 0
 	}
 	return float64(m.chaptersDone+m.chapters) / minutes
+}
+
+// byteRate is the download rate in bytes per second, averaged over the run like the chapter rate.
+func (m *Model) byteRate() float64 {
+	if m.startedAt.IsZero() {
+		return 0
+	}
+	seconds := time.Since(m.startedAt).Seconds()
+	if seconds < 1 || m.bytes == 0 {
+		return 0
+	}
+	return float64(m.bytes) / seconds
 }
 
 func (m *Model) eta() (time.Duration, bool) {

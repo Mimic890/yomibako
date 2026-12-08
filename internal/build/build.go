@@ -218,6 +218,8 @@ type Options struct {
 	Progress      func(format string, args ...any)
 	// OnChapter reports the chapter being built, so a queue can show progress inside a volume.
 	OnChapter func(done, total int)
+	// OnBytes reports how much a chapter weighed, so the screen can show a download rate.
+	OnBytes func(bytes int)
 }
 
 // Result is a built volume.
@@ -258,6 +260,14 @@ func BuildVolume(ctx context.Context, opts Options) (Result, error) {
 		}
 
 		chapters = append(chapters, epub.Chapter{Title: content.Title, HTML: content.HTML})
+
+		weighed := len(content.HTML)
+		for _, image := range content.Images {
+			weighed += len(image.Bytes)
+		}
+		if opts.OnBytes != nil {
+			opts.OnBytes(weighed)
+		}
 
 		if !opts.IncludeImages {
 			continue
