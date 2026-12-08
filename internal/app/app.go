@@ -374,14 +374,14 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 	if !opts.Force {
 		pending := make([]build.Volume, 0, len(prepared))
 		for _, unit := range prepared {
-			if _, have := tracked.Volume(unit.Label); have {
+			if a.Built(tracked, unit.Label) {
 				continue
 			}
 			pending = append(pending, unit)
 		}
 		prepared = pending
 		if len(prepared) == 0 {
-			return nil, fmt.Errorf("всё выбранное уже скачано - пересобрать можно с --force")
+			return nil, fmt.Errorf("всё выбранное уже скачано и лежит на диске - пересобрать можно с --force")
 		}
 	}
 
@@ -416,6 +416,30 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 		return nil, err
 	}
 	return pipeline.Run(ctx, runOpts)
+}
+
+// Built says whether a volume needs no work: the state has a record for it and the file that record
+// points at is still on the disk. The state is the truth for what was downloaded and for the new
+// chapters check, but a file the user moved to the server and deleted locally has to be rebuilt,
+// otherwise "already downloaded" is a lie the disk flatly contradicts.
+func (a *App) Built(title *state.Title, label string) bool {
+	volume, recorded := title.Volume(label)
+	if !recorded {
+		return false
+	}
+	if volume.File == "" {
+		return false
+	}
+	path := volume.File
+	if !filepath.IsAbs(path) {
+		dir := title.Dir
+		if dir == "" {
+			dir = filepath.Join(a.Config.OutPath(), pipeline.SafeName(title.Name))
+		}
+		path = filepath.Join(dir, volume.File)
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 // firstNonEmpty returns the first value that is not blank.

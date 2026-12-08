@@ -545,11 +545,7 @@ func (m *Model) keyVolumes(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
 		m.chosen = map[string]bool{}
 		for _, volume := range m.volumes {
-			known := false
-			if recorded != nil {
-				_, known = recorded.Volume(volume.Label)
-			}
-			if !known {
+			if recorded == nil || !m.app.Built(recorded, volume.Label) {
 				m.chosen[volume.Label] = true
 			}
 		}
@@ -651,10 +647,8 @@ func (m *Model) pending() ([]string, int) {
 		if !m.chosen[volume.Label] {
 			continue
 		}
-		if recorded != nil {
-			if _, have := recorded.Volume(volume.Label); have {
-				continue
-			}
+		if recorded != nil && m.app.Built(recorded, volume.Label) {
+			continue
 		}
 		labels = append(labels, volume.Label)
 		chapters += len(volume.Chapters)
@@ -1196,7 +1190,11 @@ func (m *Model) viewVolumes(width, height int) string {
 		line := " " + mark + " " + pad(build.VolumeTitle(volume.Label), 10) + fmt.Sprintf("%4d глав", len(volume.Chapters))
 		if recorded != nil {
 			if known, ok := recorded.Volume(volume.Label); ok {
-				line += styleOK.Render(fmt.Sprintf("  скачан (%d)", known.Chapters))
+				if m.app.Built(recorded, volume.Label) {
+					line += styleOK.Render(fmt.Sprintf("  скачан (%d)", known.Chapters))
+				} else {
+					line += styleWarn.Render(fmt.Sprintf("  в базе, файла нет (%d)", known.Chapters))
+				}
 			}
 		}
 		if i == m.pick {
