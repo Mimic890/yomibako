@@ -248,6 +248,19 @@ func printInfo(a *app.App, info app.Info) {
 	fmt.Println("качать: yomibako get \"" + info.Title.Title + "\"")
 }
 
+// listTitles prints the tracked titles numbered, the way get accepts them.
+func listTitles(a *app.App) error {
+	if len(a.State.Titles) == 0 {
+		return errors.New("в state.json пусто: yomibako add <ссылка>")
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "№\tТАЙТЛ\tИСТОЧНИК\tФАЙЛОВ")
+	for i, title := range a.State.Titles {
+		fmt.Fprintf(w, "%d\t%s\t%s\t%d\n", i+1, title.Name, a.Registry.Label(title.Source), len(title.Volumes))
+	}
+	return w.Flush()
+}
+
 // ── get ─────────────────────────────────────────────────────────────────────────────────────────
 
 // runGet downloads a title that add recorded. The layout and the format are asked before anything
@@ -268,13 +281,19 @@ func runGet(args []string) error {
 		return err
 	}
 	input := fs.Arg(0)
-	if input == "" {
-		return errors.New("нужен тайтл: ссылка или имя из state.json")
-	}
 
 	a, err := o.open()
 	if err != nil {
 		return err
+	}
+	if input == "" {
+		if err := listTitles(a); err != nil {
+			return err
+		}
+		return errors.New("выбери тайтл: yomibako get <номер|имя|ссылка>")
+	}
+	if number, err := strconv.Atoi(input); err == nil && number >= 1 && number <= len(a.State.Titles) {
+		input = a.State.Titles[number-1].Name
 	}
 	tracked, _, err := a.Tracked(input)
 	if err != nil {
@@ -651,11 +670,15 @@ func printSync(a *app.App, report app.SyncTitle) {
 			recordedChapters++
 		}
 	}
-	fmt.Printf("  база:  %d файлов, %d глав (%s)\n", report.Recorded, recordedChapters, title.Layout)
-	fmt.Printf("  диск:  %d из %d записанных файлов на месте\n", report.OnDisk, report.Recorded)
+	if title.Layout == "" {
+		fmt.Printf("  база:  %d файлов (ещё не качался)\n", report.Recorded)
+	} else {
+		fmt.Printf("  база:  %d файлов, %d глав (%s)\n", report.Recorded, recordedChapters, title.Layout)
+	}
+	fmt.Printf("  диск:  %d из %d записанных файлов лежит локально\n", report.OnDisk, report.Recorded)
 
 	if len(report.Missing) > 0 {
-		fmt.Printf("  файлов нет: %s\n", joinVolumes(report.Missing))
+		fmt.Printf("  локально нет: %s (база всё равно считает их скачанными)\n", joinVolumes(report.Missing))
 	}
 	if len(report.Adoptable) > 0 {
 		parts := make([]string, 0, len(report.Adoptable))

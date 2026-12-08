@@ -38,15 +38,16 @@ type SyncTitle struct {
 	Err error
 }
 
-// Clean reports whether all three sides agree.
+// Clean reports whether the database agrees with the site: nothing new there and nothing on disk
+// that the database does not know about.
 func (s SyncTitle) Clean() bool {
-	return s.Err == nil && len(s.Missing) == 0 && len(s.Adoptable) == 0 && len(s.Orphans) == 0 &&
-		len(s.New) == 0 && len(s.Grown) == 0
+	return s.Err == nil && len(s.Adoptable) == 0 && len(s.New) == 0 && len(s.Grown) == 0
 }
 
-// HasWork reports whether fixing the title would change anything.
+// HasWork reports whether fixing the title would change the database. A file that is gone is not
+// work: local files are a cache, the database is what counts.
 func (s SyncTitle) HasWork() bool {
-	return len(s.Missing) > 0 || len(s.Adoptable) > 0
+	return len(s.Adoptable) > 0
 }
 
 // Sync compares every tracked title with its source and with the disk.
@@ -65,6 +66,13 @@ func (a *App) syncTitle(ctx context.Context, title state.Title) SyncTitle {
 	report := SyncTitle{Title: title, Recorded: len(title.Volumes)}
 
 	if src, ok := a.Registry.ByName(title.Source); ok {
+		// Refresh the card first: the site knows the name and the status, the database knows what
+		// has been downloaded.
+		if tracked := a.State.Find(title.Source, title.Slug); tracked != nil {
+			if _, err := a.Refresh(ctx, src, tracked); err == nil {
+				title = *tracked
+			}
+		}
 		chapters, err := src.Chapters(ctx, title.Slug)
 		if err != nil {
 			report.Err = err
@@ -125,15 +133,13 @@ func (a *App) syncTitle(ctx context.Context, title state.Title) SyncTitle {
 	return report
 }
 
-// Apply writes what the comparison found back into the state: records without files are dropped,
-// files that are clearly a volume of the title are adopted.
+// Apply writes what the comparison found back into the state. Local files are only a cache, so a
+// record never disappears because its file is gone: only files that are clearly a volume of the
+// title are adopted.
 func (a *App) Apply(report SyncTitle) {
 	entry := a.State.Find(report.Title.Source, report.Title.Slug)
 	if entry == nil {
 		return
-	}
-	for _, missing := range report.Missing {
-		entry.RemoveVolume(missing.Label)
 	}
 	for _, adopt := range report.Adoptable {
 		entry.SetVolume(adopt)

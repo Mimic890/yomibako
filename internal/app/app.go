@@ -341,6 +341,12 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 	if err != nil {
 		return nil, err
 	}
+	// The site is the source of truth for the card: refresh it before touching the files.
+	tracked.Name = title.Title
+	if title.Status != "" {
+		tracked.Status = title.Status
+	}
+	_ = a.Save()
 	chapters, err := src.Chapters(ctx, title.Slug)
 	if err != nil {
 		return nil, err
@@ -455,6 +461,29 @@ func relativeTo(dir, path string) string {
 	return rel
 }
 
+// Refresh updates the stored card of a title from the site: its name and its status. The database
+// stays the source of truth for what is downloaded; the site is the source of truth for what the
+// title is and whether it is finished.
+func (a *App) Refresh(ctx context.Context, src source.Source, title *state.Title) (source.Title, error) {
+	fresh, err := src.Title(ctx, title.Slug)
+	if err != nil {
+		return source.Title{}, err
+	}
+	changed := false
+	if fresh.Title != "" && fresh.Title != title.Name {
+		title.Name = fresh.Title
+		changed = true
+	}
+	if fresh.Status != "" && fresh.Status != title.Status {
+		title.Status = fresh.Status
+		changed = true
+	}
+	if changed {
+		_ = a.Save()
+	}
+	return fresh, nil
+}
+
 // Reports checks every tracked title. The source is looked up by name; a title whose source is not
 // registered is reported as an error instead of being skipped silently.
 func (a *App) Reports(ctx context.Context) []check.Report {
@@ -464,6 +493,10 @@ func (a *App) Reports(ctx context.Context) []check.Report {
 		if !ok {
 			reports = append(reports, check.Report{Title: title, Err: fmt.Errorf("источник %q не настроен", title.Source)})
 			continue
+		}
+		if tracked := a.State.Find(title.Source, title.Slug); tracked != nil {
+			_, _ = a.Refresh(ctx, src, tracked)
+			title = *tracked
 		}
 		reports = append(reports, check.Check(ctx, src, title))
 		if err := ctx.Err(); err != nil {

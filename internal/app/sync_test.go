@@ -30,11 +30,17 @@ func TestSyncTitleClean(t *testing.T) {
 	if !clean.Clean() {
 		t.Fatal("an agreeing title is reported as broken")
 	}
-	broken := SyncTitle{
-		Missing: []state.Volume{{Label: "2"}},
+	// Local files are a cache: a record without its file is not a disagreement.
+	cached := SyncTitle{Recorded: 2, OnDisk: 1, Missing: []state.Volume{{Label: "2"}}}
+	if !cached.Clean() {
+		t.Fatal("a file that is gone locally is treated as broken")
 	}
-	if broken.Clean() || !broken.HasWork() {
-		t.Fatal("a missing file is not reported")
+	if cached.HasWork() {
+		t.Fatal("a file that is gone locally is something sync would fix")
+	}
+	adoptable := SyncTitle{Adoptable: []state.Volume{{Label: "3", Chapters: 5}}}
+	if adoptable.Clean() || !adoptable.HasWork() {
+		t.Fatal("a file without a record is not reported as work")
 	}
 	siteOnly := SyncTitle{
 		New: []build.Volume{{Label: "3"}},
@@ -45,7 +51,7 @@ func TestSyncTitleClean(t *testing.T) {
 	if siteOnly.HasWork() {
 		t.Fatal("a new volume on the site is not something sync can fix")
 	}
-	grown := SyncTitle{Title: state.Title{}, Grown: []check.Update{{Label: "1", Have: 5, Site: 8}}}
+	grown := SyncTitle{Grown: []check.Update{{Label: "1", Have: 5, Site: 8}}}
 	if grown.Clean() {
 		t.Fatal("a grown volume is ignored")
 	}

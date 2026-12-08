@@ -18,6 +18,7 @@ import (
 	"github.com/Mimic890/yomibako/internal/check"
 	"github.com/Mimic890/yomibako/internal/pipeline"
 	"github.com/Mimic890/yomibako/internal/source"
+	"github.com/Mimic890/yomibako/internal/state"
 )
 
 // Run starts the menu for a project directory.
@@ -60,6 +61,7 @@ const (
 	screenLayout
 	screenFormat
 	screenSync
+	screenPick
 )
 
 type menuItem struct {
@@ -138,6 +140,8 @@ type Model struct {
 
 	flow       string
 	added      app.Info
+	pickTitles []state.Title
+	pickCursor int
 	layouts    []string
 	layoutPick int
 	formats    []string
@@ -288,6 +292,8 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyFormat(key)
 	case screenSync:
 		return m.keySync(key)
+	case screenPick:
+		return m.keyPick(key)
 	case screenProgress:
 		if key.String() == "esc" && m.cancel != nil {
 			m.cancel()
@@ -337,12 +343,15 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 		m.screen = screenURL
 		return m, textinput.Blink
 	case 1:
+		if len(m.app.State.Titles) == 0 {
+			m.status = "сначала добавь тайтл: «Добавить тайтл» или yomibako add <ссылка>"
+			return m, nil
+		}
 		m.flow = "get"
-		m.input.SetValue("")
-		m.input.Placeholder = "ссылка или имя из state.json"
-		m.input.Focus()
-		m.screen = screenURL
-		return m, textinput.Blink
+		m.pickTitles = m.app.State.Titles
+		m.pickCursor = 0
+		m.screen = screenPick
+		return m, nil
 	case 2:
 		m.screen = screenTitles
 		return m, nil
@@ -515,6 +524,31 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.volumeDone, m.volumeTotal = 0, len(selected)
 		m.screen = screenProgress
 		return m, m.startDownload(selected, m.layout, m.format)
+	}
+	return m, nil
+}
+
+// keyPick chooses a tracked title to download.
+func (m *Model) keyPick(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc", "q":
+		m.screen = screenMenu
+	case "up", "k":
+		if m.pickCursor > 0 {
+			m.pickCursor--
+		}
+	case "down", "j":
+		if m.pickCursor < len(m.pickTitles)-1 {
+			m.pickCursor++
+		}
+	case "enter":
+		if len(m.pickTitles) == 0 {
+			return m, nil
+		}
+		m.link = m.pickTitles[m.pickCursor].Name
+		m.busy = true
+		m.status = "читаю тома с сайта..."
+		return m, m.loadVolumes(m.link)
 	}
 	return m, nil
 }
@@ -731,6 +765,8 @@ func (m *Model) View() string {
 		body = m.viewFormat()
 	case screenSync:
 		body = m.viewSync()
+	case screenPick:
+		body = m.viewPick()
 	}
 
 	if m.err != nil {
@@ -790,7 +826,7 @@ func (m *Model) viewVolumes() string {
 		if m.chosen[volume.Label] {
 			mark = styleOK.Render("[x]")
 		}
-		line := fmt.Sprintf("%s %-10s %4d глав", mark, build.VolumeTitle(volume.Label), len(volume.Chapters))
+		line := fmt.Sprintf("%s %s %4d глав", mark, pad(build.VolumeTitle(volume.Label), 10), len(volume.Chapters))
 		if recorded != nil {
 			if known, ok := recorded.Volume(volume.Label); ok {
 				line += styleOK.Render(fmt.Sprintf("  скачан (%d)", known.Chapters))
@@ -829,7 +865,7 @@ func (m *Model) viewDone() string {
 			limit = 12
 		}
 		for _, result := range m.results[:limit] {
-			out.WriteString(fmt.Sprintf("  %-12s %4d глав  %8s\n", build.VolumeTitle(result.Label), result.Chapters, pipeline.HumanSize(result.Size)))
+			out.WriteString(fmt.Sprintf("  %s %4d глав  %8s\n", pad(build.VolumeTitle(result.Label), 12), result.Chapters, pipeline.HumanSize(result.Size)))
 		}
 		if len(m.results) > limit {
 			out.WriteString(styleMuted.Render(fmt.Sprintf("  … и ещё %d", len(m.results)-limit)) + "\n")
@@ -847,7 +883,7 @@ func (m *Model) viewTitles() string {
 	}
 	var out strings.Builder
 	out.WriteString(stats)
-	out.WriteString(styleMuted.Render(fmt.Sprintf("%-38s %-12s %6s %6s\n", "ТАЙТЛ", "ИСТОЧНИК", "ТОМОВ", "ГЛАВ")))
+	out.WriteString(styleMuted.Render(pad("ТАЙТЛ", 38)+pad("ИСТОЧНИК", 14)+pad("ТОМОВ", 7)+"ГЛАВ") + "\n")
 	for _, title := range m.app.State.Titles {
 		chapters := 0
 		for _, volume := range title.Volumes {
@@ -857,7 +893,7 @@ func (m *Model) viewTitles() string {
 		if len([]rune(name)) > 36 {
 			name = string([]rune(name)[:35]) + "…"
 		}
-		out.WriteString(fmt.Sprintf("%-38s %-12s %6d %6d\n", name, m.app.Registry.Label(title.Source), len(title.Volumes), chapters))
+		out.WriteString(pad(name, 38) + pad(m.app.Registry.Label(title.Source), 14) + pad(fmt.Sprintf("%d", len(title.Volumes)), 7) + fmt.Sprintf("%d", chapters) + "\n")
 	}
 	out.WriteString("\n" + styleHelp.Render("esc в меню · yomibako list показывает пути"))
 	return out.String()
@@ -912,7 +948,7 @@ func (m *Model) viewAdded() string {
 			out.WriteString(styleMuted.Render(fmt.Sprintf("… и ещё %d томов", len(info.Volumes)-i)) + "\n")
 			break
 		}
-		out.WriteString(fmt.Sprintf("  %-10s %d глав\n", build.VolumeTitle(volume.Label), len(volume.Chapters)))
+		out.WriteString(fmt.Sprintf("  %s %d глав\n", pad(build.VolumeTitle(volume.Label), 10), len(volume.Chapters)))
 	}
 	if info.Known > 0 {
 		out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("в state.json уже записано файлов: %d", info.Known)))
@@ -954,6 +990,34 @@ func (m *Model) viewFormat() string {
 	return out.String()
 }
 
+func (m *Model) viewPick() string {
+	var out strings.Builder
+	out.WriteString(styleAccent.Render("что скачать?") + "\n\n")
+	visible := m.height - 12
+	if visible < 5 {
+		visible = 20
+	}
+	start := 0
+	if m.pickCursor >= visible {
+		start = m.pickCursor - visible + 1
+	}
+	for i := start; i < len(m.pickTitles) && i < start+visible; i++ {
+		title := m.pickTitles[i]
+		line := pad(title.Name, 42) + " " + styleMuted.Render(m.app.Registry.Label(title.Source))
+		if count := len(title.Volumes); count > 0 {
+			line += styleMuted.Render(fmt.Sprintf("  в базе: %d", count))
+		} else {
+			line += styleMuted.Render("  ещё не качался")
+		}
+		if i == m.pickCursor {
+			line = stylePick.Render(" " + line + " ")
+		}
+		out.WriteString(line + "\n")
+	}
+	out.WriteString("\n" + styleHelp.Render("enter выбрать · esc в меню"))
+	return out.String()
+}
+
 func (m *Model) viewSync() string {
 	if m.busy {
 		return m.spinner.View() + " сверяю сайт, state.json и файлы на диске..."
@@ -981,7 +1045,7 @@ func (m *Model) viewSync() string {
 			len(report.Site), report.Recorded, report.OnDisk, report.Recorded)
 		out.WriteString(styleMuted.Render(line) + "\n")
 		if len(report.Missing) > 0 {
-			out.WriteString(styleErr.Render(fmt.Sprintf("   файлов нет: %d", len(report.Missing))) + "\n")
+			out.WriteString(styleMuted.Render(fmt.Sprintf("   локально нет: %d файлов (база считает скачанными)", len(report.Missing))) + "\n")
 		}
 		if len(report.Adoptable) > 0 {
 			out.WriteString(styleMuted.Render(fmt.Sprintf("   на диске, но не в базе: %d файлов", len(report.Adoptable))) + "\n")
@@ -1009,7 +1073,7 @@ func (m *Model) viewInfo() string {
 	var out strings.Builder
 	out.WriteString(styleAccent.Render("папка проекта") + "\n\n")
 	for _, row := range rows {
-		out.WriteString(styleMuted.Render(fmt.Sprintf("%-14s", row[0])) + " " + row[1] + "\n")
+		out.WriteString(styleMuted.Render(pad(row[0], 14)) + " " + row[1] + "\n")
 	}
 	out.WriteString("\n" + styleHelp.Render("state.json правится руками: том считается скачанным по записи в нём"))
 	out.WriteString("\n" + styleHelp.Render("esc в меню"))
@@ -1020,7 +1084,7 @@ func (m *Model) viewCookies() string {
 	var out strings.Builder
 	out.WriteString(styleAccent.Render("куки по источникам") + "\n\n")
 	for i, info := range m.cookies {
-		line := fmt.Sprintf("%-10s %-18s ", info.Label, info.Host)
+		line := pad(info.Label, 10) + pad(info.Host, 18) + " "
 		if info.Cookies > 0 {
 			line += styleOK.Render(fmt.Sprintf("%d шт", info.Cookies))
 		} else {
@@ -1045,6 +1109,14 @@ func (m *Model) viewCookieInput() string {
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────────────────────
+
+// pad keeps columns straight: %-38s in fmt counts bytes, and Cyrillic takes two bytes a letter.
+func pad(value string, width int) string {
+	if size := lipgloss.Width(value); size < width {
+		return value + strings.Repeat(" ", width-size)
+	}
+	return value
+}
 
 func totalVolumes(a *app.App) int {
 	total := 0
