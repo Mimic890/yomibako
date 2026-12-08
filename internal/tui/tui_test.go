@@ -1,0 +1,155 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/Mimic890/yomibako/internal/app"
+	"github.com/Mimic890/yomibako/internal/build"
+	"github.com/Mimic890/yomibako/internal/source"
+	"github.com/Mimic890/yomibako/internal/state"
+)
+
+func testModel(t *testing.T) *Model {
+	t.Helper()
+	dir := t.TempDir()
+	if _, err := app.Init(dir); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	a, err := app.Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	model := newModel(a, &logSink{})
+	model.home = dir
+	model.title.Title = "Начало после конца"
+	model.title.Slug = "14841--beginning-after-the-end-novel"
+	if src, ok := a.Registry.ByName("ranobelib"); ok {
+		model.src = src
+	}
+	return model
+}
+
+func volumesFixture() []build.Volume {
+	out := make([]build.Volume, 0, 3)
+	for _, label := range []string{"1", "2", "3"} {
+		chapters := make([]source.Chapter, 0, 4)
+		for i := 0; i < 4; i++ {
+			chapters = append(chapters, source.Chapter{Index: float64(i + 1), DisplayTitle: "Глава"})
+		}
+		out = append(out, build.Volume{Label: label, Number: len(label), Chapters: chapters})
+	}
+	return out
+}
+
+// Every frame must fit the terminal it is drawn into: a line wider than the screen wraps and the
+// boxes fall apart.
+func TestScreensFitTheTerminal(t *testing.T) {
+	model := testModel(t)
+	model.volumes = volumesFixture()
+	model.chosen = map[string]bool{"1": true}
+	model.layouts = []string{build.LayoutVolumes}
+	model.formats = []string{build.FormatEPUB}
+	model.unitIndex, model.totalUnits = 2, 3
+	model.chapters, model.allChapters = 3, 4
+	model.chaptersDone, model.totalChaps = 4, 12
+	model.unitLabel = "Том 2"
+	model.layout = build.LayoutVolumes
+	model.format = build.FormatEPUB
+	model.startedAt = time.Now().Add(-time.Minute)
+	model.logLines = []string{"12:00:00 старт: 3 файлов, 12 глав", "12:00:01 [INFO] Том 2: сборка, глав 4"}
+	model.pickTitles = model.app.State.Titles
+
+	screens := []screen{
+		screenMenu, screenVolumes, screenProgress, screenDone, screenTitles,
+		screenCheck, screenCookies, screenInfo, screenAdded, screenLayout,
+		screenFormat, screenSync, screenPick, screenURL,
+	}
+	for _, size := range [][2]int{{40, 12}, {80, 24}, {100, 32}, {160, 48}} {
+		model.width, model.height = size[0], size[1]
+		for _, at := range screens {
+			model.screen = at
+			frame := model.View()
+			for _, line := range strings.Split(frame, "\n") {
+				if width := ansi.StringWidth(line); width > size[0]-1 {
+					t.Fatalf("%dx%d screen %d: line is %d wide: %q", size[0], size[1], at, width, line)
+				}
+			}
+		}
+	}
+}
+
+// The volume counter must survive chapter updates: it used to be reset to zero by every chapter
+// message, so the screen said "том 1 из 1" while the second volume was being built.
+func TestChapterMessageKeepsTheVolumeCounter(t *testing.T) {
+	model := testModel(t)
+	model.screen = screenProgress
+	model.unitIndex, model.totalUnits, model.unitLabel = 2, 5, "Том 2"
+
+	model.Update(unitMsg{index: 2, total: 5, label: "Том 2", chapters: 26})
+	model.Update(chapterMsg{done: 7, total: 26})
+
+	if model.totalUnits != 5 || model.unitIndex != 2 {
+		t.Fatalf("volume counter is %d of %d, want 2 of 5", model.unitIndex, model.totalUnits)
+	}
+	if model.unitLabel != "Том 2" {
+		t.Fatalf("volume name is %q, want Том 2", model.unitLabel)
+	}
+	model.width, model.height = 100, 32
+	if frame := model.View(); !strings.Contains(frame, "том 2 из 5") {
+		t.Fatalf("the screen does not show the volume it is building:\n%s", frame)
+	}
+}
+
+// Speed and the estimate come from what was actually built, not from a guess.
+func TestProgressShowsSpeedAndEstimate(t *testing.T) {
+	model := testModel(t)
+	model.screen = screenProgress
+	model.layout = build.LayoutVolumes
+	model.unitIndex, model.totalUnits = 1, 2
+	model.unitLabel = "Том 1"
+	model.chapters, model.allChapters = 10, 20
+	model.chaptersDone, model.totalChaps = 30, 50
+	model.startedAt = time.Now().Add(-2 * time.Minute)
+	model.width, model.height = 100, 32
+
+	frame := model.View()
+	if !strings.Contains(frame, "глав/мин") {
+		t.Fatalf("no speed in the frame:\n%s", frame)
+	}
+	if !strings.Contains(frame, "осталось") {
+		t.Fatalf("no estimate in the frame:\n%s", frame)
+	}
+	if !strings.Contains(frame, "лог") {
+		t.Fatalf("no log pane in the frame:\n%s", frame)
+	}
+}
+
+// The pending set is what the download builds: volumes the state already has are not counted, or
+// the screen promises files it will never write.
+func TestPendingSkipsRecordedVolumes(t *testing.T) {
+	model := testModel(t)
+	model.volumes = volumesFixture()
+	model.chosen = map[string]bool{"1": true, "2": true}
+
+	labels, chapters := model.pending()
+	if len(labels) != 2 || chapters != 8 {
+		t.Fatalf("pending is %v with %d chapters, want both volumes and 8 chapters", labels, chapters)
+	}
+
+	entry := model.app.State.Upsert(state.Title{
+		Source: model.src.Name(),
+		Slug:   model.title.Slug,
+		Name:   model.title.Title,
+		Kind:   string(model.src.Kind()),
+	})
+	entry.SetVolume(state.Volume{Label: "1", Chapters: 4})
+
+	labels, chapters = model.pending()
+	if len(labels) != 1 || labels[0] != "2" || chapters != 4 {
+		t.Fatalf("pending is %v with %d chapters, want only volume 2 with 4 chapters", labels, chapters)
+	}
+}

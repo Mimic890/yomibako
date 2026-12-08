@@ -328,6 +328,7 @@ type DownloadOptions struct {
 
 	Progress  func(format string, args ...any)
 	OnChapter func(done, total int)
+	OnUnit    func(index, total int, volume build.Volume)
 	OnVolume  func(done, total int, result pipeline.Result)
 }
 
@@ -403,6 +404,7 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 		IncludeImages: a.Config.ImagesEnabled() && !opts.NoImages,
 		Progress:      opts.Progress,
 		OnChapter:     opts.OnChapter,
+		OnUnit:        opts.OnUnit,
 		OnVolume: func(done, total int, result pipeline.Result) {
 			a.record(src, title, layout, format, result)
 			if opts.OnVolume != nil {

@@ -35,6 +35,8 @@ type Options struct {
 	OnVolume func(done, total int, result Result)
 	// OnChapter reports the chapter being built inside the current volume.
 	OnChapter func(done, total int)
+	// OnUnit reports the file that is being built right now, before its first chapter is fetched.
+	OnUnit func(index, total int, volume build.Volume)
 }
 
 // Result is one written file.
@@ -109,11 +111,14 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 
 	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
-	for _, volume := range planned {
+	for index, volume := range planned {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
 		started := time.Now()
+		if opts.OnUnit != nil {
+			opts.OnUnit(index+1, len(planned), volume)
+		}
 		logx.Infof("%s: сборка, глав %d", build.Display(volume), len(volume.Chapters))
 
 		coverURL := opts.Covers[volume.Label]
@@ -172,11 +177,14 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 	}
 	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
-	for _, volume := range planned {
+	for index, volume := range planned {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
 		started := time.Now()
+		if opts.OnUnit != nil {
+			opts.OnUnit(index+1, len(planned), volume)
+		}
 		label := build.Display(volume)
 		logx.Infof("%s: сборка, глав %d", label, len(volume.Chapters))
 

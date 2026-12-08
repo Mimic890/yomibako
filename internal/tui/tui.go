@@ -1,21 +1,25 @@
-// Package tui is the interactive menu: pick a link, pick volumes, watch the download, check for
-// new chapters and keep the cookies fresh without remembering any command.
+// Package tui is the interactive menu: pick a title, pick volumes, watch the download, check for
+// chapters and keep the cookies fresh without remembering a single command.
 package tui
 
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Mimic890/yomibako/internal/app"
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/check"
+	"github.com/Mimic890/yomibako/internal/logx"
 	"github.com/Mimic890/yomibako/internal/pipeline"
 	"github.com/Mimic890/yomibako/internal/source"
 	"github.com/Mimic890/yomibako/internal/state"
@@ -27,21 +31,80 @@ func Run(home string) error {
 	if err != nil {
 		return err
 	}
-	program := tea.NewProgram(newModel(a), tea.WithAltScreen())
+	// The program runs on the alternate screen, so a log line printed the usual way lands on top of
+	// a box and eats part of it. Logs go into the pane instead.
+	sink := &logSink{}
+	logx.SetOutput(sink)
+	defer logx.SetOutput(os.Stdout)
+
+	program := tea.NewProgram(newModel(a, sink), tea.WithAltScreen())
 	_, err = program.Run()
 	return err
 }
 
+// logSink keeps the last log lines for the pane at the bottom of the download screen.
+type logSink struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (s *logSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// "2026/12/08 12:25:01 [INFO] ..." -> "12:25:01 [INFO] ...": the date is dead weight here.
+		if len(line) > 11 && line[4] == '/' && line[10] == ' ' {
+			line = line[11:]
+		}
+		s.add(line)
+	}
+	return len(p), nil
+}
+
+func (s *logSink) add(line string) {
+	s.lines = append(s.lines, line)
+	if len(s.lines) > 400 {
+		s.lines = s.lines[len(s.lines)-400:]
+	}
+}
+
+// addf writes a line of the utility's own next to the pipeline's log.
+func (s *logSink) addf(format string, args ...any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.add(time.Now().Format("15:04:05") + " " + fmt.Sprintf(format, args...))
+}
+
+func (s *logSink) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = nil
+}
+
+func (s *logSink) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, len(s.lines))
+	copy(out, s.lines)
+	return out
+}
+
 var (
-	styleTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	styleBorder = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
+	styleTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("45"))
+	styleAccent = lipgloss.NewStyle().Foreground(lipgloss.Color("45"))
 	styleMuted  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	styleAccent = lipgloss.NewStyle().Foreground(lipgloss.Color("39"))
-	styleOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	styleHelp   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	styleOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
 	styleWarn   = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	styleErr    = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	stylePick   = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("255"))
-	styleHelp   = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
-	styleBox    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 2)
+	stylePick   = lipgloss.NewStyle().Background(lipgloss.Color("237")).Foreground(lipgloss.Color("255"))
+	styleBarOn  = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	styleBarOff = lipgloss.NewStyle().Foreground(lipgloss.Color("236"))
 )
 
 type screen int
@@ -87,18 +150,30 @@ type volumesMsg struct {
 	volumes []build.Volume
 	err     error
 }
-type progressMsg struct {
-	label      string
-	chapters   int
-	total      int
-	done       int
-	volumes    int
-	allVolumes int
+
+// unitMsg says which file is being built right now: the volume counter was zeroed by chapter
+// messages before, and the screen kept showing "том 1 из 1" while the third volume was in flight.
+type unitMsg struct {
+	index    int
+	total    int
+	label    string
+	chapters int
 }
-type volumeMsg struct {
-	done, total int
-	result      pipeline.Result
+
+type chapterMsg struct {
+	done  int
+	total int
+	text  string
 }
+
+type fileMsg struct {
+	done   int
+	total  int
+	result pipeline.Result
+}
+
+type logTickMsg struct{}
+
 type downloadMsg struct {
 	results []pipeline.Result
 	err     error
@@ -120,6 +195,7 @@ type cookieSavedMsg struct {
 type Model struct {
 	app    *app.App
 	home   string
+	sink   *logSink
 	screen screen
 	width  int
 	height int
@@ -149,11 +225,17 @@ type Model struct {
 	layout     string
 	format     string
 
+	// progress
+	startedAt    time.Time
+	unitIndex    int
+	totalUnits   int
+	unitLabel    string
 	chapters     int
 	allChapters  int
-	volumeDone   int
-	volumeTotal  int
-	currentLabel string
+	chaptersDone int
+	totalChaps   int
+	currentText  string
+	logLines     []string
 
 	results []pipeline.Result
 	dur     time.Duration
@@ -168,11 +250,10 @@ type Model struct {
 	cancel  context.CancelFunc
 }
 
-func newModel(a *app.App) *Model {
+func newModel(a *app.App, sink *logSink) *Model {
 	input := textinput.New()
 	input.Placeholder = "https://ranobelib.me/ru/book/..."
 	input.CharLimit = 0
-	input.Width = 72
 	input.Prompt = "> "
 
 	spin := spinner.New()
@@ -182,6 +263,7 @@ func newModel(a *app.App) *Model {
 	return &Model{
 		app:       a,
 		home:      a.Config.ProjectDir,
+		sink:      sink,
 		screen:    screenMenu,
 		menuItems: menu,
 		input:     input,
@@ -203,6 +285,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.spinner, cmd = m.spinner.Update(msg)
 		return m, cmd
+	case logTickMsg:
+		m.logLines = m.sink.snapshot()
+		if m.screen == screenProgress {
+			return m, m.logTick()
+		}
+		return m, nil
 	case volumesMsg:
 		m.busy = false
 		m.status = ""
@@ -225,17 +313,27 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.added = msg.info
 		m.screen = screenAdded
 		return m, nil
-	case progressMsg:
-		m.currentLabel = msg.label
-		m.chapters = msg.chapters
-		m.allChapters = msg.total
-		m.volumeDone = msg.done
-		m.volumeTotal = msg.allVolumes
+	case unitMsg:
+		m.unitIndex = msg.index
+		m.totalUnits = msg.total
+		m.unitLabel = msg.label
+		m.allChapters = msg.chapters
+		m.chapters = 0
+		m.currentText = ""
+		m.sink.addf("%s: главы %d", msg.label, msg.chapters)
 		return m, m.wait()
-	case volumeMsg:
-		m.volumeDone = msg.done
-		m.volumeTotal = msg.total
+	case chapterMsg:
+		m.chapters = msg.done
+		m.allChapters = msg.total
+		if msg.text != "" {
+			m.currentText = msg.text
+		}
+		return m, m.wait()
+	case fileMsg:
+		m.chaptersDone += msg.result.Chapters
 		m.results = append(m.results, msg.result)
+		m.chapters = 0
+		m.currentText = ""
 		return m, m.wait()
 	case downloadMsg:
 		m.busy = false
@@ -243,6 +341,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.dur = msg.dur
 		m.err = msg.err
 		m.screen = screenDone
+		m.logLines = m.sink.snapshot()
 		return m, nil
 	case checkMsg:
 		m.busy = false
@@ -298,6 +397,7 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if key.String() == "esc" && m.cancel != nil {
 			m.cancel()
 			m.status = "останавливаю после текущей главы"
+			m.sink.addf("остановка после текущей главы")
 		}
 		return m, nil
 	case screenDone, screenTitles, screenCheck, screenInfo, screenAdded:
@@ -512,20 +612,54 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "enter":
 		m.format = m.formats[m.formatPick]
-		selected := make([]string, 0, len(m.chosen))
-		for _, volume := range m.volumes {
-			if m.chosen[volume.Label] {
-				selected = append(selected, volume.Label)
-			}
+		selected, chapters := m.pending()
+		if len(selected) == 0 {
+			m.screen = screenVolumes
+			m.status = "всё выбранное уже скачано: отметь другие тома"
+			return m, nil
 		}
 		m.busy = true
 		m.results = nil
 		m.status = ""
-		m.volumeDone, m.volumeTotal = 0, len(selected)
+		m.unitIndex, m.totalUnits = 0, len(selected)
+		m.chapters, m.allChapters = 0, 0
+		m.chaptersDone = 0
+		m.totalChaps = chapters
+		m.unitLabel = ""
+		m.currentText = ""
+		m.startedAt = time.Now()
 		m.screen = screenProgress
-		return m, m.startDownload(selected, m.layout, m.format)
+		m.sink.reset()
+		m.sink.addf("старт: %d файлов, %d глав · %s · %s", len(selected), chapters,
+			build.LayoutTitle(m.layout), build.FormatTitle(m.format))
+		// A chapter layout makes one file per chapter, so the file counter is the chapter counter.
+		if m.layout == build.LayoutChapters || m.layout == build.LayoutVolumeChapters {
+			m.totalUnits = chapters
+		}
+		return m, tea.Batch(m.startDownload(selected, m.layout, m.format), m.logTick())
 	}
 	return m, nil
+}
+
+// pending is what the download will actually build: the picked volumes minus the ones the state
+// already has. Counting the whole selection made the screen promise more files than it got.
+func (m *Model) pending() ([]string, int) {
+	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
+	labels := make([]string, 0, len(m.chosen))
+	chapters := 0
+	for _, volume := range m.volumes {
+		if !m.chosen[volume.Label] {
+			continue
+		}
+		if recorded != nil {
+			if _, have := recorded.Volume(volume.Label); have {
+				continue
+			}
+		}
+		labels = append(labels, volume.Label)
+		chapters += len(volume.Chapters)
+	}
+	return labels, chapters
 }
 
 // keyPick chooses a tracked title to download.
@@ -630,6 +764,11 @@ func (m *Model) wait() tea.Cmd {
 	}
 }
 
+// logTick refreshes the log pane from the sink while the download runs.
+func (m *Model) logTick() tea.Cmd {
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg { return logTickMsg{} })
+}
+
 func (m *Model) loadVolumes(link string) tea.Cmd {
 	a := m.app
 	return func() tea.Msg {
@@ -669,19 +808,25 @@ func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
 		Progress: func(format_ string, args ...any) {
 			line := fmt.Sprintf(format_, args...)
 			select {
-			case channel <- progressMsg{label: line}:
+			case channel <- chapterMsg{text: chapterText(line)}:
 			default:
 			}
 		},
 		OnChapter: func(done, total int) {
 			select {
-			case channel <- progressMsg{chapters: done, total: total}:
+			case channel <- chapterMsg{done: done, total: total}:
+			default:
+			}
+		},
+		OnUnit: func(index, total int, volume build.Volume) {
+			select {
+			case channel <- unitMsg{index: index, total: total, label: build.Display(volume), chapters: len(volume.Chapters)}:
 			default:
 			}
 		},
 		OnVolume: func(done, total int, result pipeline.Result) {
 			select {
-			case channel <- volumeMsg{done: done, total: total, result: result}:
+			case channel <- fileMsg{done: done, total: total, result: result}:
 			default:
 			}
 		},
@@ -694,6 +839,16 @@ func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
 		channel <- downloadMsg{results: results, err: err, dur: time.Since(started)}
 	}()
 	return m.wait()
+}
+
+// chapterText drops the "[3/26] " counter the builder puts in front of the chapter title.
+func chapterText(line string) string {
+	if strings.HasPrefix(line, "[") {
+		if end := strings.Index(line, "] "); end > 0 {
+			return strings.TrimSpace(line[end+2:])
+		}
+	}
+	return strings.TrimSpace(line)
 }
 
 func (m *Model) startCheck() tea.Cmd {
@@ -732,337 +887,610 @@ func (m *Model) saveCookie(name string, body []byte) tea.Cmd {
 	}
 }
 
-// ── view ───────────────────────────────────────────────────────────────────────────────────────
+// ── layout helpers ─────────────────────────────────────────────────────────────────────────────
+
+// size is the usable area: one column less than the terminal, otherwise the right border wraps.
+func (m *Model) size() (int, int) {
+	width, height := m.width, m.height
+	if width <= 0 {
+		width = 80
+	}
+	if height <= 0 {
+		height = 24
+	}
+	width--
+	if width < 30 {
+		width = 30
+	}
+	if height < 10 {
+		height = 10
+	}
+	return width, height
+}
+
+// panel draws a framed box the way btop does: rounded corners, the title sitting in the top border.
+func panel(title, body string, width, height int) string {
+	if width < 12 {
+		width = 12
+	}
+	inner := width - 2
+	content := inner - 2
+
+	head := "─"
+	if title != "" {
+		head = "─ " + title + " "
+	}
+	if ansi.StringWidth(head) > inner-1 {
+		head = ansi.Truncate(head, inner-1, "…")
+	}
+	var out strings.Builder
+	out.WriteString(styleBorder.Render("╭"))
+	styled := head
+	if title != "" {
+		styled = "─ " + styleTitle.Render(title) + " "
+		if ansi.StringWidth(head) > inner-1 {
+			styled = styleBorder.Render(head)
+		}
+	}
+	out.WriteString(styled)
+	out.WriteString(styleBorder.Render(strings.Repeat("─", max(0, inner-ansi.StringWidth(styled)))))
+	out.WriteString(styleBorder.Render("╮"))
+	out.WriteString("\n")
+
+	lines := strings.Split(body, "\n")
+	if height > 0 {
+		limit := height - 2
+		if limit < 0 {
+			limit = 0
+		}
+		if len(lines) > limit {
+			lines = lines[:limit]
+		}
+		for len(lines) < limit {
+			lines = append(lines, "")
+		}
+	}
+	for _, line := range lines {
+		out.WriteString(styleBorder.Render("│") + " " + cell(line, content) + " " + styleBorder.Render("│") + "\n")
+	}
+	out.WriteString(styleBorder.Render("╰" + strings.Repeat("─", inner) + "╯"))
+	return out.String()
+}
+
+// cell pads a line to the width, cutting it short when it does not fit.
+func cell(line string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	size := ansi.StringWidth(line)
+	if size > width {
+		return ansi.Truncate(line, width, "…")
+	}
+	return line + strings.Repeat(" ", width-size)
+}
+
+// fit cuts a line to the width without padding it.
+func fit(line string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if ansi.StringWidth(line) <= width {
+		return line
+	}
+	return ansi.Truncate(line, width, "…")
+}
+
+// row puts a label on the left and a value on the right, both inside the width.
+func row(left, right string, width int) string {
+	right = fit(right, width/2)
+	gap := width - ansi.StringWidth(left) - ansi.StringWidth(right)
+	if gap < 1 {
+		return fit(left, width)
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+// ── view ──────────────────────────────────────────────────────────────────────────────────────
 
 func (m *Model) View() string {
-	var body string
-	switch m.screen {
-	case screenMenu:
-		body = m.viewMenu()
-	case screenURL:
-		body = m.viewURL()
-	case screenVolumes:
-		body = m.viewVolumes()
-	case screenProgress:
-		body = m.viewProgress()
-	case screenDone:
-		body = m.viewDone()
-	case screenTitles:
-		body = m.viewTitles()
-	case screenCheck:
-		body = m.viewCheck()
-	case screenCookies:
-		body = m.viewCookies()
-	case screenCookieInput:
-		body = m.viewCookieInput()
-	case screenInfo:
-		body = m.viewInfo()
-	case screenAdded:
-		body = m.viewAdded()
-	case screenLayout:
-		body = m.viewLayout()
-	case screenFormat:
-		body = m.viewFormat()
-	case screenSync:
-		body = m.viewSync()
-	case screenPick:
-		body = m.viewPick()
-	}
+	width, height := m.size()
+	parts := []string{m.headerPanel(width)} // three lines
+	used := 3
 
 	if m.err != nil {
-		body += "\n" + styleErr.Render("ошибка: "+m.err.Error())
+		parts = append(parts, panel("ошибка", styleErr.Render(m.err.Error()), width, 3))
+		used += 3
 	}
-	if m.status != "" {
-		body += "\n" + styleMuted.Render(m.status)
+	foot := m.footer()
+	if foot != "" {
+		used++
 	}
-	return lipgloss.NewStyle().Padding(1, 2).Render(m.header() + "\n\n" + body)
+	bodyHeight := height - used
+	if bodyHeight < 4 {
+		bodyHeight = 4
+	}
+	parts = append(parts, m.body(width, bodyHeight))
+	if foot != "" {
+		parts = append(parts, fit(foot, width))
+	}
+	return strings.Join(parts, "\n")
 }
 
-func (m *Model) header() string {
-	left := styleTitle.Render("yomibako")
+func (m *Model) headerPanel(width int) string {
+	left := styleTitle.Render("yomibako") + styleMuted.Render(" · "+m.screenTitle())
 	right := styleHelp.Render(m.home)
-	return lipgloss.JoinHorizontal(lipgloss.Center, left, "  ", right)
+	return panel("", row(left, right, width-4), width, 3)
 }
 
-func (m *Model) viewMenu() string {
+func (m *Model) screenTitle() string {
+	if m.screen == screenProgress {
+		return m.title.Title
+	}
+	names := map[screen]string{
+		screenMenu:        "меню",
+		screenURL:         "добавить тайтл",
+		screenVolumes:     "тома",
+		screenDone:        "готово",
+		screenTitles:      "мои тайтлы",
+		screenCheck:       "новые главы",
+		screenCookies:     "куки",
+		screenCookieInput: "куки",
+		screenInfo:        "папка проекта",
+		screenAdded:       "карточка",
+		screenLayout:      "раскладка",
+		screenFormat:      "формат",
+		screenSync:        "синхронизация",
+		screenPick:        "выбор тайтла",
+	}
+	return names[m.screen]
+}
+
+func (m *Model) footer() string {
+	hints := map[screen]string{
+		screenMenu:        "↑↓ выбор · enter открыть · q выход",
+		screenURL:         "enter прочитать · esc назад",
+		screenVolumes:     "пробел отметить · a все · n новое · enter дальше · esc назад",
+		screenLayout:      "enter дальше · esc к томам",
+		screenFormat:      "enter скачать · esc к раскладке",
+		screenProgress:    "esc остановить · ctrl+c выйти",
+		screenDone:        "enter в меню",
+		screenTitles:      "esc в меню · yomibako list показывает пути",
+		screenCheck:       "esc в меню",
+		screenSync:        "f починить · esc в меню",
+		screenCookies:     "enter вставить строку Cookie · d удалить · esc в меню",
+		screenCookieInput: "enter сохранить · esc отмена",
+		screenInfo:        "esc в меню",
+		screenAdded:       "enter в меню · скачать: «Скачать тайтл»",
+		screenPick:        "enter выбрать · esc в меню",
+	}
+	hint := hints[m.screen]
+	if m.status != "" {
+		if hint != "" {
+			hint = m.status + " · " + hint
+		} else {
+			hint = m.status
+		}
+	}
+	return styleHelp.Render(hint)
+}
+
+func (m *Model) body(width, height int) string {
+	switch m.screen {
+	case screenMenu:
+		return m.viewMenu(width, height)
+	case screenURL:
+		return m.viewURL(width, height)
+	case screenVolumes:
+		return m.viewVolumes(width, height)
+	case screenProgress:
+		return m.viewProgress(width, height)
+	case screenDone:
+		return m.viewDone(width, height)
+	case screenTitles:
+		return m.viewTitles(width, height)
+	case screenCheck:
+		return m.viewCheck(width, height)
+	case screenCookies:
+		return m.viewCookies(width, height)
+	case screenCookieInput:
+		return m.viewCookieInput(width, height)
+	case screenInfo:
+		return m.viewInfo(width, height)
+	case screenAdded:
+		return m.viewAdded(width, height)
+	case screenLayout:
+		return m.viewLayout(width, height)
+	case screenFormat:
+		return m.viewFormat(width, height)
+	case screenSync:
+		return m.viewSync(width, height)
+	case screenPick:
+		return m.viewPick(width, height)
+	}
+	return ""
+}
+
+// listCount is how many list rows fit into a panel of the given height, with the lines above the
+// list and the "… ещё N" line taken into account.
+func listCount(height, above int) int {
+	count := height - 2 - above
+	if count < 1 {
+		count = 1
+	}
+	return count
+}
+
+func (m *Model) viewMenu(width, height int) string {
+	wide := width >= 78
 	lines := make([]string, 0, len(m.menuItems))
 	for i, item := range m.menuItems {
-		cursor := "  "
-		title := item.title
-		hint := styleHelp.Render(item.hint)
+		title := pad(item.title, 22)
 		if i == m.cursor {
-			cursor = styleAccent.Render("▸ ")
-			title = stylePick.Render(" " + item.title + " ")
+			line := styleAccent.Render("▸") + stylePick.Render(" "+title+" ")
+			if wide && item.hint != "" {
+				line += " " + styleHelp.Render(fit(item.hint, width-34))
+			}
+			lines = append(lines, line)
+			continue
 		}
-		lines = append(lines, cursor+title+"  "+hint)
+		line := "  " + title
+		if wide && item.hint != "" {
+			line += styleHelp.Render(fit(item.hint, width-28))
+		}
+		lines = append(lines, line)
 	}
-	stats := fmt.Sprintf("тайтлов: %d · томов: %d", len(m.app.State.Titles), totalVolumes(m.app))
-	footer := styleHelp.Render("↑↓ выбор · enter открыть · q выход")
-	return strings.Join(lines, "\n") + "\n\n" + styleMuted.Render(stats) + "\n" + footer
+
+	boxHeight := len(lines) + 2
+	if boxHeight > height {
+		boxHeight = height
+	}
+	if height-boxHeight > 3 {
+		// The rest of the screen is the project summary, btop keeps such boxes at the bottom.
+		stats := m.stats()
+		return panel("меню", strings.Join(lines, "\n"), width, boxHeight) + "\n" +
+			panel("проект", stats, width, height-boxHeight-1)
+	}
+	return panel("меню", strings.Join(lines, "\n"), width, boxHeight)
 }
 
-func (m *Model) viewURL() string {
-	return styleAccent.Render("ссылка на тайтл") + "\n\n" + m.input.View() +
-		"\n\n" + styleHelp.Render("enter прочитать · esc назад")
+func (m *Model) stats() string {
+	width := m.width - 6
+	lines := []string{
+		styleMuted.Render(pad("папка", 10)) + fit(m.home, width-10),
+		styleMuted.Render(pad("state", 10)) + fit(m.app.Config.StatePath(), width-10),
+		"",
+		styleMuted.Render(pad("тайтлов", 10)) + fmt.Sprintf("%d", len(m.app.State.Titles)),
+		styleMuted.Render(pad("файлов", 10)) + fmt.Sprintf("%d", totalVolumes(m.app)),
+	}
+	return strings.Join(lines, "\n")
 }
 
-func (m *Model) viewVolumes() string {
-	var out strings.Builder
-	out.WriteString(styleAccent.Render(m.title.Title) + "  " + styleMuted.Render(m.app.Registry.Label(m.src.Name())) + "\n")
-	out.WriteString(styleMuted.Render(fmt.Sprintf("томов: %d, глав: %d", len(m.volumes), countChapters(m.volumes))) + "\n\n")
+func (m *Model) viewURL(width, height int) string {
+	body := m.input.View()
+	if m.busy {
+		body = m.spinner.View() + " " + m.status
+	}
+	return panel("ссылка на тайтл", body, width, 5)
+}
 
+func (m *Model) viewVolumes(width, height int) string {
 	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
-	visible := m.height - 12
-	if visible < 5 {
-		visible = 20
+	head := []string{
+		row(styleAccent.Render(fit(m.title.Title, width-30)), m.app.Registry.Label(m.src.Name()), width-4),
+		styleMuted.Render(fmt.Sprintf("томов: %d, глав: %d", len(m.volumes), countChapters(m.volumes))),
+		"",
 	}
+
+	capacity := listCount(height, len(head)+1)
 	start := 0
-	if m.pick >= visible {
-		start = m.pick - visible + 1
+	if m.pick >= capacity {
+		start = m.pick - capacity + 1
 	}
-	for i := start; i < len(m.volumes) && i < start+visible; i++ {
+	lines := head
+	for i := start; i < len(m.volumes) && i < start+capacity; i++ {
 		volume := m.volumes[i]
-		mark := "[ ]"
+		mark := styleMuted.Render("[ ]")
 		if m.chosen[volume.Label] {
 			mark = styleOK.Render("[x]")
 		}
-		line := fmt.Sprintf("%s %s %4d глав", mark, pad(build.VolumeTitle(volume.Label), 10), len(volume.Chapters))
+		line := " " + mark + " " + pad(build.VolumeTitle(volume.Label), 10) + fmt.Sprintf("%4d глав", len(volume.Chapters))
 		if recorded != nil {
 			if known, ok := recorded.Volume(volume.Label); ok {
 				line += styleOK.Render(fmt.Sprintf("  скачан (%d)", known.Chapters))
 			}
 		}
 		if i == m.pick {
-			line = stylePick.Render(" " + line + " ")
+			line = stylePick.Render(pad(line, width-6))
 		}
-		out.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	out.WriteString("\n" + styleHelp.Render("пробел отметить · a все · n только новое · enter скачать · esc назад"))
-	return out.String()
+
+	selected := 0
+	for _, on := range m.chosen {
+		if on {
+			selected++
+		}
+	}
+	if selected > 0 {
+		lines = append(lines, "", styleOK.Render(fmt.Sprintf("выбрано томов: %d", selected)))
+	}
+	return panel("тома", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewProgress() string {
-	bar := progressBar(m.chapters, m.allChapters, 40)
-	out := styleAccent.Render("скачиваю") + "\n\n"
-	out += fmt.Sprintf("том %d из %d\n", max(m.volumeDone, 1), max(m.volumeTotal, 1))
-	out += bar + fmt.Sprintf("  %d/%d глав\n\n", m.chapters, m.allChapters)
-	if m.currentLabel != "" {
-		out += styleMuted.Render(m.currentLabel)
+func (m *Model) viewProgress(width, height int) string {
+	done := m.chaptersDone + m.chapters
+	head := []string{}
+
+	kind := "том"
+	if m.layout == build.LayoutChapters || m.layout == build.LayoutVolumeChapters {
+		kind = "файл"
 	}
-	out += "\n\n" + styleHelp.Render("esc остановить")
-	return out
+	unit := fmt.Sprintf("%s %d из %d", kind, max(m.unitIndex, 1), max(m.totalUnits, 1))
+	if m.unitLabel != "" {
+		unit += styleMuted.Render(" · " + m.unitLabel)
+	}
+	head = append(head, styleAccent.Render(unit))
+
+	barWidth := width - 26
+	if barWidth < 12 {
+		barWidth = 12
+	}
+	bar := progressBar(m.chapters, m.allChapters, barWidth)
+	head = append(head, bar+fmt.Sprintf("  %d/%d глав", m.chapters, m.allChapters))
+
+	summary := fmt.Sprintf("всего: %d/%d глав · файлов: %d/%d", done, m.totalChaps, len(m.results), m.totalUnits)
+	head = append(head, summary)
+
+	speed := "скорость: считаю..."
+	if rate := m.speed(); rate > 0 {
+		speed = fmt.Sprintf("скорость: %.1f глав/мин", rate)
+		if eta, ok := m.eta(); ok {
+			speed += fmt.Sprintf(" · осталось ~%s", humanDuration(eta))
+		}
+	}
+	head = append(head, speed)
+
+	current := "сейчас: —"
+	if m.currentText != "" {
+		current = "сейчас: " + fit(m.currentText, width-14)
+	}
+	head = append(head, styleMuted.Render(current))
+
+	boxHeight := len(head) + 2
+	if boxHeight > height {
+		boxHeight = height
+		return panel("скачивание", strings.Join(head, "\n"), width, boxHeight)
+	}
+	logHeight := height - boxHeight
+	if logHeight < 3 {
+		return panel("скачивание", strings.Join(head, "\n"), width, boxHeight)
+	}
+
+	lines := m.logLines
+	if len(lines) > logHeight-2 {
+		lines = lines[len(lines)-(logHeight-2):]
+	}
+	pane := make([]string, 0, len(lines))
+	for _, line := range lines {
+		style := styleMuted
+		switch {
+		case strings.Contains(line, "[ERROR]"):
+			style = styleErr
+		case strings.Contains(line, "[WARN]"):
+			style = styleWarn
+		case strings.Contains(line, "готово"):
+			style = styleOK
+		}
+		pane = append(pane, style.Render(line))
+	}
+	return panel("скачивание", strings.Join(head, "\n"), width, boxHeight) + "\n" +
+		panel("лог", strings.Join(pane, "\n"), width, logHeight)
 }
 
-func (m *Model) viewDone() string {
-	var out strings.Builder
-	if m.err != nil {
-		out.WriteString(styleErr.Render("не получилось: "+m.err.Error()) + "\n\n")
-	}
+func (m *Model) viewDone(width, height int) string {
+	lines := []string{}
 	if len(m.results) > 0 {
-		out.WriteString(styleOK.Render("готово") + styleMuted.Render(fmt.Sprintf(" · %d файлов · %s", len(m.results), m.dur.Round(time.Second))) + "\n\n")
-		limit := len(m.results)
-		if limit > 12 {
-			limit = 12
+		lines = append(lines, styleOK.Render("готово")+styleMuted.Render(fmt.Sprintf(" · %d файлов · %s",
+			len(m.results), m.dur.Round(time.Second))), "")
+		limit := listCount(height, len(lines)+2)
+		for i, result := range m.results {
+			if i >= limit {
+				lines = append(lines, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(m.results)-limit)))
+				break
+			}
+			lines = append(lines, pad(build.VolumeTitle(result.Label), 14)+
+				fmt.Sprintf("%4d глав  %8s", result.Chapters, pipeline.HumanSize(result.Size)))
 		}
-		for _, result := range m.results[:limit] {
-			out.WriteString(fmt.Sprintf("  %s %4d глав  %8s\n", pad(build.VolumeTitle(result.Label), 12), result.Chapters, pipeline.HumanSize(result.Size)))
-		}
-		if len(m.results) > limit {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("  … и ещё %d", len(m.results)-limit)) + "\n")
-		}
-		out.WriteString("\n" + styleMuted.Render(m.app.Config.OutPath()) + "\n")
+		lines = append(lines, "", styleMuted.Render(m.app.Config.OutPath()))
 	}
-	out.WriteString("\n" + styleHelp.Render("enter в меню"))
-	return out.String()
+	if len(lines) == 0 {
+		if m.err != nil {
+			lines = append(lines, styleMuted.Render("файлов не собрано"), "")
+		} else {
+			lines = append(lines, styleMuted.Render("ничего не скачано"))
+		}
+	}
+	return panel("готово", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewTitles() string {
-	stats := fmt.Sprintf("папка: %s\nstate: %s\n\n", m.app.Config.OutPath(), m.app.Config.StatePath())
-	if len(m.app.State.Titles) == 0 {
-		return stats + styleMuted.Render("пока ничего не скачано") + "\n\n" + styleHelp.Render("esc в меню")
+func (m *Model) viewTitles(width, height int) string {
+	head := []string{
+		row(styleMuted.Render("папка"), m.app.Config.OutPath(), width-4),
+		row(styleMuted.Render("state"), m.app.Config.StatePath(), width-4),
+		"",
 	}
-	var out strings.Builder
-	out.WriteString(stats)
-	out.WriteString(styleMuted.Render(pad("ТАЙТЛ", 38)+pad("ИСТОЧНИК", 14)+pad("ТОМОВ", 7)+"ГЛАВ") + "\n")
-	for _, title := range m.app.State.Titles {
+	if len(m.app.State.Titles) == 0 {
+		head = append(head, styleMuted.Render("пока ничего не скачано"))
+		return panel("мои тайтлы", strings.Join(head, "\n"), width, height)
+	}
+
+	nameWidth := width - 34
+	if nameWidth < 16 {
+		nameWidth = 16
+	}
+	rows := []string{styleMuted.Render(pad("ТАЙТЛ", nameWidth) + pad("ИСТОЧНИК", 12) + pad("ФАЙЛОВ", 8) + "ГЛАВ")}
+	capacity := listCount(height, len(head)+1)
+	for i, title := range m.app.State.Titles {
+		if i >= capacity {
+			rows = append(rows, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(m.app.State.Titles)-capacity)))
+			break
+		}
 		chapters := 0
 		for _, volume := range title.Volumes {
 			chapters += volume.Chapters
 		}
-		name := title.Name
-		if len([]rune(name)) > 36 {
-			name = string([]rune(name)[:35]) + "…"
-		}
-		out.WriteString(pad(name, 38) + pad(m.app.Registry.Label(title.Source), 14) + pad(fmt.Sprintf("%d", len(title.Volumes)), 7) + fmt.Sprintf("%d", chapters) + "\n")
+		rows = append(rows, pad(fit(title.Name, nameWidth-2), nameWidth)+
+			pad(m.app.Registry.Label(title.Source), 12)+
+			pad(fmt.Sprintf("%d", len(title.Volumes)), 8)+
+			fmt.Sprintf("%d", chapters))
 	}
-	out.WriteString("\n" + styleHelp.Render("esc в меню · yomibako list показывает пути"))
-	return out.String()
+	return panel("мои тайтлы", strings.Join(append(head, rows...), "\n"), width, height)
 }
 
-func (m *Model) viewCheck() string {
+func (m *Model) viewCheck(width, height int) string {
 	if m.busy {
-		return m.spinner.View() + " спрашиваю сайты по записям в state.json..."
+		return panel("новые главы", m.spinner.View()+" спрашиваю сайты по записям в state.json...", width, 3)
 	}
 	if len(m.reports) == 0 {
-		return styleMuted.Render("проверять нечего: сначала что-нибудь скачай") + "\n\n" + styleHelp.Render("esc в меню")
+		return panel("новые главы", styleMuted.Render("проверять нечего: сначала что-нибудь скачай"), width, 3)
 	}
-	var out strings.Builder
+	lines := []string{}
 	news := 0
 	for _, report := range m.reports {
-		name := report.Title.Name
-		if len([]rune(name)) > 44 {
-			name = string([]rune(name)[:43]) + "…"
-		}
+		name := fit(report.Title.Name, width-8)
 		if report.HasNews() {
 			news++
-			out.WriteString(styleOK.Render("● ") + name + "\n  " + styleMuted.Render(report.Summary()) + "\n")
+			lines = append(lines, styleOK.Render("● ")+name, "  "+styleMuted.Render(report.Summary()))
 			continue
 		}
-		out.WriteString(styleMuted.Render("· "+name+" - "+report.Summary()) + "\n")
+		lines = append(lines, styleMuted.Render("· "+name+" - "+report.Summary()))
 	}
-	out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("проверено: %d, с новым: %d", len(m.reports), news)))
-	out.WriteString("\n" + styleHelp.Render("esc в меню · скачать новый том: add --all"))
-	return out.String()
+	lines = append(lines, "", styleMuted.Render(fmt.Sprintf("проверено: %d, с новым: %d", len(m.reports), news)))
+	return panel("новые главы", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewAdded() string {
+func (m *Model) viewAdded(width, height int) string {
 	info := m.added
-	var out strings.Builder
-	out.WriteString(styleAccent.Render(info.Title.Title) + "\n")
+	lines := []string{styleAccent.Render(fit(info.Title.Title, width-6))}
 	if len(info.Title.Authors) > 0 {
-		out.WriteString(styleMuted.Render("автор: "+strings.Join(info.Title.Authors, ", ")) + "\n")
+		lines = append(lines, styleMuted.Render(fit("автор: "+strings.Join(info.Title.Authors, ", "), width-6)))
 	}
-	line := m.app.Registry.Label(info.SourceName) + " · " + string(info.Kind)
+	meta := m.app.Registry.Label(info.SourceName) + " · " + string(info.Kind)
 	if info.Title.Status != "" {
-		line += " · " + info.Title.Status
+		meta += " · " + info.Title.Status
 	}
-	out.WriteString(styleMuted.Render(line) + "\n\n")
+	lines = append(lines, styleMuted.Render(meta), "")
 
 	chapters := 0
 	for _, volume := range info.Volumes {
 		chapters += len(volume.Chapters)
 	}
-	out.WriteString(fmt.Sprintf("томов: %d, глав: %d\n\n", len(info.Volumes), chapters))
+	lines = append(lines, fmt.Sprintf("томов: %d, глав: %d", len(info.Volumes), chapters), "")
+	capacity := listCount(height, len(lines))
 	for i, volume := range info.Volumes {
-		if i == 8 {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("… и ещё %d томов", len(info.Volumes)-i)) + "\n")
+		if i >= capacity {
+			lines = append(lines, styleMuted.Render(fmt.Sprintf("… и ещё %d томов", len(info.Volumes)-i)))
 			break
 		}
-		out.WriteString(fmt.Sprintf("  %s %d глав\n", pad(build.VolumeTitle(volume.Label), 10), len(volume.Chapters)))
+		lines = append(lines, "  "+pad(build.VolumeTitle(volume.Label), 10)+fmt.Sprintf("%d глав", len(volume.Chapters)))
 	}
 	if info.Known > 0 {
-		out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("в state.json уже записано файлов: %d", info.Known)))
+		lines = append(lines, "", styleMuted.Render(fmt.Sprintf("в state.json уже записано файлов: %d", info.Known)))
 	}
-	out.WriteString("\n\n" + styleOK.Render("записано в state.json") + "\n")
-	out.WriteString(styleHelp.Render("скачать: меню «Скачать тайтл» или yomibako get <имя>") + "\n")
-	out.WriteString(styleHelp.Render("enter в меню"))
-	return out.String()
+	lines = append(lines, "", styleOK.Render("записано в state.json"))
+	return panel("карточка", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewLayout() string {
-	var out strings.Builder
-	out.WriteString(styleAccent.Render(m.title.Title) + "\n\n")
-	out.WriteString("как сохранять?\n\n")
+func (m *Model) viewLayout(width, height int) string {
+	lines := []string{styleAccent.Render(fit(m.title.Title, width-6)), "", "как сохранять?", ""}
 	for i, layout := range m.layouts {
 		line := "  " + build.LayoutTitle(layout)
 		if i == m.layoutPick {
-			line = stylePick.Render(" " + build.LayoutTitle(layout) + " ")
-			line = styleAccent.Render("▸ ") + line
+			line = styleAccent.Render("▸") + stylePick.Render(" "+build.LayoutTitle(layout)+" ")
 		}
-		out.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	out.WriteString("\n" + styleHelp.Render("enter дальше · esc к томам"))
-	return out.String()
+	return panel("раскладка", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewFormat() string {
-	var out strings.Builder
-	out.WriteString(styleAccent.Render(m.title.Title) + styleMuted.Render(" · "+build.LayoutTitle(m.layout)) + "\n\n")
-	out.WriteString("в каком формате?\n\n")
+func (m *Model) viewFormat(width, height int) string {
+	lines := []string{
+		styleAccent.Render(fit(m.title.Title, width-30)) + styleMuted.Render(" · "+build.LayoutTitle(m.layout)),
+		"", "в каком формате?", "",
+	}
 	for i, format := range m.formats {
 		line := "  " + build.FormatTitle(format)
 		if i == m.formatPick {
-			line = styleAccent.Render("▸ ") + stylePick.Render(" "+build.FormatTitle(format)+" ")
+			line = styleAccent.Render("▸") + stylePick.Render(" "+build.FormatTitle(format)+" ")
 		}
-		out.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	out.WriteString("\n" + styleHelp.Render("enter скачать · esc к раскладке"))
-	return out.String()
+	return panel("формат", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewPick() string {
-	var out strings.Builder
-	out.WriteString(styleAccent.Render("что скачать?") + "\n\n")
-	visible := m.height - 12
-	if visible < 5 {
-		visible = 20
-	}
+func (m *Model) viewPick(width, height int) string {
+	capacity := listCount(height, 2)
 	start := 0
-	if m.pickCursor >= visible {
-		start = m.pickCursor - visible + 1
+	if m.pickCursor >= capacity {
+		start = m.pickCursor - capacity + 1
 	}
-	for i := start; i < len(m.pickTitles) && i < start+visible; i++ {
+	lines := []string{}
+	for i := start; i < len(m.pickTitles) && i < start+capacity; i++ {
 		title := m.pickTitles[i]
-		line := pad(title.Name, 42) + " " + styleMuted.Render(m.app.Registry.Label(title.Source))
+		line := fit(title.Name, width-34) + " " + styleMuted.Render(m.app.Registry.Label(title.Source))
 		if count := len(title.Volumes); count > 0 {
 			line += styleMuted.Render(fmt.Sprintf("  в базе: %d", count))
 		} else {
 			line += styleMuted.Render("  ещё не качался")
 		}
 		if i == m.pickCursor {
-			line = stylePick.Render(" " + line + " ")
+			line = stylePick.Render(" " + fit(line, width-6) + " ")
 		}
-		out.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	out.WriteString("\n" + styleHelp.Render("enter выбрать · esc в меню"))
-	return out.String()
+	return panel("что скачать?", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewSync() string {
+func (m *Model) viewSync(width, height int) string {
 	if m.busy {
-		return m.spinner.View() + " сверяю сайт, state.json и файлы на диске..."
+		return panel("синхронизация", m.spinner.View()+" сверяю сайт, state.json и файлы на диске...", width, 3)
 	}
 	if len(m.syncs) == 0 {
-		return styleMuted.Render("сверять нечего: сначала добавь тайтл") + "\n\n" + styleHelp.Render("esc в меню")
+		return panel("синхронизация", styleMuted.Render("сверять нечего: сначала добавь тайтл"), width, 3)
 	}
-	var out strings.Builder
+	lines := []string{}
 	broken := 0
 	for _, report := range m.syncs {
-		name := report.Title.Name
-		if len([]rune(name)) > 40 {
-			name = string([]rune(name)[:39]) + "…"
-		}
+		name := fit(report.Title.Name, width-10)
 		if report.Clean() {
-			out.WriteString(styleOK.Render("✓ ") + name + "\n")
+			lines = append(lines, styleOK.Render("✓ ")+name)
 			continue
 		}
 		broken++
-		out.WriteString(styleWarn.Render("! ") + name + "\n")
+		lines = append(lines, styleWarn.Render("! ")+name)
 		if report.Err != nil {
-			out.WriteString(styleMuted.Render("   сайт недоступен: "+report.Err.Error()) + "\n")
+			lines = append(lines, styleMuted.Render("   сайт недоступен: "+fit(report.Err.Error(), width-24)))
 		}
-		line := fmt.Sprintf("   сайт: %d томов · база: %d файлов · диск: %d из %d",
-			len(report.Site), report.Recorded, report.OnDisk, report.Recorded)
-		out.WriteString(styleMuted.Render(line) + "\n")
+		lines = append(lines, styleMuted.Render(fmt.Sprintf("   сайт: %d томов · база: %d файлов · диск: %d из %d",
+			len(report.Site), report.Recorded, report.OnDisk, report.Recorded)))
 		if len(report.Missing) > 0 {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("   локально нет: %d файлов (база считает скачанными)", len(report.Missing))) + "\n")
+			lines = append(lines, styleMuted.Render(fmt.Sprintf("   локально нет: %d файлов (база считает скачанными)", len(report.Missing))))
 		}
 		if len(report.Adoptable) > 0 {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("   на диске, но не в базе: %d файлов", len(report.Adoptable))) + "\n")
+			lines = append(lines, styleMuted.Render(fmt.Sprintf("   на диске, но не в базе: %d файлов", len(report.Adoptable))))
 		}
 		if len(report.New) > 0 {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("   новых томов на сайте: %d", len(report.New))) + "\n")
+			lines = append(lines, styleMuted.Render(fmt.Sprintf("   новых томов на сайте: %d", len(report.New))))
 		}
 		if len(report.Grown) > 0 {
-			out.WriteString(styleMuted.Render(fmt.Sprintf("   выросших томов: %d", len(report.Grown))) + "\n")
+			lines = append(lines, styleMuted.Render(fmt.Sprintf("   выросших томов: %d", len(report.Grown))))
 		}
 	}
-	out.WriteString("\n" + styleMuted.Render(fmt.Sprintf("тайтлов: %d, расходятся: %d", len(m.syncs), broken)))
-	out.WriteString("\n" + styleHelp.Render("f починить · esc в меню"))
-	return out.String()
+	lines = append(lines, "", styleMuted.Render(fmt.Sprintf("тайтлов: %d, расходятся: %d", len(m.syncs), broken)))
+	return panel("синхронизация", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewInfo() string {
+func (m *Model) viewInfo(width, height int) string {
 	rows := [][2]string{
 		{"папка проекта", m.app.Config.ProjectDir},
 		{"конфиг", m.app.Config.ConfigPath()},
@@ -1070,19 +1498,16 @@ func (m *Model) viewInfo() string {
 		{"куки", m.app.Config.CookiesPath()},
 		{"книги", m.app.Config.OutPath()},
 	}
-	var out strings.Builder
-	out.WriteString(styleAccent.Render("папка проекта") + "\n\n")
-	for _, row := range rows {
-		out.WriteString(styleMuted.Render(pad(row[0], 14)) + " " + row[1] + "\n")
+	lines := make([]string, 0, len(rows)+2)
+	for _, item := range rows {
+		lines = append(lines, styleMuted.Render(pad(item[0], 14))+" "+fit(item[1], width-20))
 	}
-	out.WriteString("\n" + styleHelp.Render("state.json правится руками: том считается скачанным по записи в нём"))
-	out.WriteString("\n" + styleHelp.Render("esc в меню"))
-	return out.String()
+	lines = append(lines, "", styleHelp.Render("state.json правится руками: том считается скачанным по записи в нём"))
+	return panel("папка проекта", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewCookies() string {
-	var out strings.Builder
-	out.WriteString(styleAccent.Render("куки по источникам") + "\n\n")
+func (m *Model) viewCookies(width, height int) string {
+	lines := []string{}
 	for i, info := range m.cookies {
 		line := pad(info.Label, 10) + pad(info.Host, 18) + " "
 		if info.Cookies > 0 {
@@ -1091,24 +1516,65 @@ func (m *Model) viewCookies() string {
 			line += styleWarn.Render("нет")
 		}
 		if i == m.cursor {
-			line = stylePick.Render(" " + line + " ")
+			line = stylePick.Render(" " + fit(line, width-6) + " ")
 		}
-		out.WriteString(line + "\n")
+		lines = append(lines, line)
 	}
-	out.WriteString("\n" + styleMuted.Render("файлы: "+m.app.Config.CookiesPath()))
-	out.WriteString("\n" + styleHelp.Render("enter вставить строку Cookie · d удалить · esc в меню"))
-	return out.String()
+	lines = append(lines, "", styleMuted.Render("файлы: "+m.app.Config.CookiesPath()))
+	return panel("куки по источникам", strings.Join(lines, "\n"), width, height)
 }
 
-func (m *Model) viewCookieInput() string {
+func (m *Model) viewCookieInput(width, height int) string {
 	title := fmt.Sprintf("куки для %s (%s)", m.app.Registry.Label(m.inputFor), m.app.Registry.Host(m.inputFor))
-	return styleAccent.Render(title) + "\n\n" + m.input.View() +
-		"\n\n" + styleMuted.Render("строка из DevTools: скопируй значение заголовка Cookie или сам заголовок") +
-		"\n" + styleMuted.Render("можно вставить и cookies.txt из экспорта браузера") +
-		"\n\n" + styleHelp.Render("enter сохранить · esc отмена")
+	lines := []string{
+		m.input.View(), "",
+		styleMuted.Render("строка из DevTools: значение заголовка Cookie или сам заголовок"),
+		styleMuted.Render("можно вставить и cookies.txt из экспорта браузера"),
+	}
+	return panel(title, strings.Join(lines, "\n"), width, 8)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────────────────────
+
+// speed is chapters per minute, averaged over the whole run: an average does not jump around the
+// way a per-second rate does, and the numbers stay honest for the estimate.
+func (m *Model) speed() float64 {
+	if m.startedAt.IsZero() {
+		return 0
+	}
+	minutes := time.Since(m.startedAt).Minutes()
+	if minutes < 0.05 {
+		return 0
+	}
+	return float64(m.chaptersDone+m.chapters) / minutes
+}
+
+func (m *Model) eta() (time.Duration, bool) {
+	rate := m.speed()
+	left := m.totalChaps - (m.chaptersDone + m.chapters)
+	if rate <= 0 || left <= 0 {
+		return 0, false
+	}
+	return time.Duration(float64(left) / rate * float64(time.Minute)), true
+}
+
+func humanDuration(d time.Duration) string {
+	if d < time.Second {
+		return "0с"
+	}
+	d = d.Round(time.Second)
+	hours := int(d.Hours())
+	minutes := int(d.Minutes()) % 60
+	seconds := int(d.Seconds()) % 60
+	switch {
+	case hours > 0:
+		return fmt.Sprintf("%dч %02dм", hours, minutes)
+	case minutes > 0:
+		return fmt.Sprintf("%dм %02dс", minutes, seconds)
+	default:
+		return fmt.Sprintf("%dс", seconds)
+	}
+}
 
 // pad keeps columns straight: %-38s in fmt counts bytes, and Cyrillic takes two bytes a letter.
 func pad(value string, width int) string {
@@ -1142,7 +1608,7 @@ func progressBar(done, total, width int) string {
 	if filled > width {
 		filled = width
 	}
-	return styleOK.Render(strings.Repeat("█", filled)) + styleMuted.Render(strings.Repeat("░", width-filled))
+	return styleBarOn.Render(strings.Repeat("█", filled)) + styleBarOff.Render(strings.Repeat("░", width-filled))
 }
 
 func max(a, b int) int {
