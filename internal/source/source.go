@@ -5,7 +5,26 @@
 // means adding a package and registering it, not touching the EPUB writer.
 package source
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// ErrCredentials marks a failure the user can fix with fresh cookies: the site wants a logged-in
+// session, or its protection turned the request away. Callers test with errors.Is to offer the
+// cookie input instead of a dead end.
+var ErrCredentials = errors.New("нужны свежие куки")
+
+// CredentialsError carries the source's own wording of such a failure: the message the user reads
+// and the sentinel callers match are separate, otherwise the text repeats itself.
+type CredentialsError struct {
+	Msg string
+}
+
+func (e *CredentialsError) Error() string { return e.Msg }
+
+// Is makes errors.Is(err, ErrCredentials) true for every message of this kind.
+func (e *CredentialsError) Is(target error) bool { return target == ErrCredentials }
 
 // SearchItem is one row of a search response.
 type SearchItem struct {

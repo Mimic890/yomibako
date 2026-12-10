@@ -66,6 +66,11 @@ const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "ошибка:", err)
+		if errors.Is(err, source.ErrCredentials) {
+			// The utility reads the cookies folder on every request, so a fresh line takes effect on
+			// the next run - say so instead of leaving the user to restart anything.
+			fmt.Fprintln(os.Stderr, "куки: yomibako cookie set <источник> --text \"a=b; c=d\" (старые с теми же именами заменятся)")
+		}
 		os.Exit(1)
 	}
 }

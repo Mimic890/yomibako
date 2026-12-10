@@ -52,6 +52,7 @@ func (s SyncTitle) HasWork() bool {
 
 // Sync compares every tracked title with its source and with the disk.
 func (a *App) Sync(ctx context.Context) []SyncTitle {
+	a.ReloadCookies()
 	out := make([]SyncTitle, 0, len(a.State.Titles))
 	for _, title := range a.State.Titles {
 		out = append(out, a.syncTitle(ctx, title))

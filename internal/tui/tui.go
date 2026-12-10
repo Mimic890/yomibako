@@ -4,6 +4,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -181,6 +182,16 @@ type downloadMsg struct {
 	err     error
 	dur     time.Duration
 }
+
+// retry is the download that failed, kept so fresh cookies can restart exactly it: same title, same
+// volumes, same layout and format, with the volumes that did land skipped as usual.
+type retry struct {
+	link     string
+	labels   []string
+	chapters int
+	layout   string
+	format   string
+}
 type checkMsg struct{ reports []check.Report }
 type syncMsg struct{ reports []app.SyncTitle }
 type addedMsg struct {
@@ -251,6 +262,11 @@ type Model struct {
 	status  string
 	channel chan tea.Msg
 	cancel  context.CancelFunc
+
+	// fixCookie is set while the user pastes cookies because the last request was turned away.
+	fixCookie bool
+	// resume is what to restart once the cookies are saved.
+	resume *retry
 }
 
 func newModel(a *app.App, sink *logSink) *Model {
@@ -346,6 +362,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.results = msg.results
 		m.dur = msg.dur
 		m.err = msg.err
+		m.fixCookie = false
+		if msg.err == nil {
+			// Nothing is left to restart: the next download picks its own volumes again.
+			m.resume = nil
+		}
 		m.screen = screenDone
 		m.logLines = m.sink.snapshot()
 		return m, nil
@@ -367,6 +388,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cookies = m.app.Cookies()
+		if m.fixCookie {
+			// The cookies came in because a request was refused: try that request again right away.
+			m.status = fmt.Sprintf("куки %s сохранены: %d шт, повторяю", m.app.Registry.Label(msg.name), msg.count)
+			m.sink.addf("куки %s обновлены, повторяю запрос", m.app.Registry.Label(msg.name))
+			if cmd := m.retryAfterCookie(); cmd != nil {
+				return m, cmd
+			}
+			m.fixCookie = false
+			m.screen = screenCookies
+			return m, nil
+		}
 		m.screen = screenCookies
 		m.status = fmt.Sprintf("куки %s сохранены: %d штук", m.app.Registry.Label(msg.name), msg.count)
 		return m, nil
@@ -380,6 +412,14 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cancel()
 		}
 		return m, tea.Quit
+	}
+
+	// The site turned the request away: enter opens the field for fresh cookies on any screen the
+	// error is shown over, and the retry starts by itself once they are saved.
+	if m.err != nil && key.String() == "enter" && m.screen != screenCookieInput && errors.Is(m.err, source.ErrCredentials) {
+		if cmd, ok := m.openCookieFix(); ok {
+			return m, cmd
+		}
 	}
 
 	switch m.screen {
@@ -489,6 +529,11 @@ func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
 		m.screen = screenMenu
 		if purpose == "cookie" {
 			m.screen = screenCookies
+		}
+		if m.fixCookie {
+			// The user backed out of the paste: the error stays, but the dialog does not.
+			m.fixCookie = false
+			m.resume = nil
 		}
 		return m, nil
 	case "enter":
@@ -620,28 +665,39 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.status = "всё выбранное уже скачано: отметь другие тома"
 			return m, nil
 		}
-		m.busy = true
-		m.results = nil
-		m.status = ""
-		m.unitIndex, m.totalUnits = 0, len(selected)
-		m.chapters, m.allChapters = 0, 0
-		m.chaptersDone = 0
-		m.totalChaps = chapters
-		m.bytes = 0
-		m.unitLabel = ""
-		m.currentText = ""
-		m.startedAt = time.Now()
-		m.screen = screenProgress
-		m.sink.reset()
-		m.sink.addf("старт: %d файлов, %d глав · %s · %s", len(selected), chapters,
-			build.LayoutTitle(m.layout), build.FormatTitle(m.format))
-		// A chapter layout makes one file per chapter, so the file counter is the chapter counter.
-		if m.layout == build.LayoutChapters || m.layout == build.LayoutVolumeChapters {
-			m.totalUnits = chapters
-		}
-		return m, tea.Batch(m.startDownload(selected, m.layout, m.format), m.logTick())
+		// The same request is kept so fresh cookies restart exactly it, not a fresh walk through
+		// the menu.
+		m.resume = &retry{link: m.link, labels: selected, chapters: chapters, layout: m.layout, format: m.format}
+		return m, m.startSelected(selected, chapters, m.layout, m.format)
 	}
 	return m, nil
+}
+
+// startSelected begins the download of the given volumes: the counters, the progress screen and the
+// job itself. It also runs again after the cookies of a refused request are replaced.
+func (m *Model) startSelected(selected []string, chapters int, layout, format string) tea.Cmd {
+	m.busy = true
+	m.results = nil
+	m.status = ""
+	m.err = nil
+	m.fixCookie = false
+	m.unitIndex, m.totalUnits = 0, len(selected)
+	m.chapters, m.allChapters = 0, 0
+	m.chaptersDone = 0
+	m.totalChaps = chapters
+	m.bytes = 0
+	m.unitLabel = ""
+	m.currentText = ""
+	m.startedAt = time.Now()
+	m.screen = screenProgress
+	m.sink.reset()
+	m.sink.addf("старт: %d файлов, %d глав · %s · %s", len(selected), chapters,
+		build.LayoutTitle(layout), build.FormatTitle(format))
+	// A chapter layout makes one file per chapter, so the file counter is the chapter counter.
+	if layout == build.LayoutChapters || layout == build.LayoutVolumeChapters {
+		m.totalUnits = chapters
+	}
+	return tea.Batch(m.startDownload(selected, layout, format), m.logTick())
 }
 
 // pending is what the download will actually build: the picked volumes minus the ones the state
@@ -751,6 +807,54 @@ func (m *Model) keyCookies(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// openCookieFix asks for a fresh Cookie header of the source that refused the request.
+func (m *Model) openCookieFix() (tea.Cmd, bool) {
+	name := m.cookieSource()
+	if name == "" {
+		return nil, false
+	}
+	m.fixCookie = true
+	m.inputFor = name
+	m.input.SetValue("")
+	m.input.Placeholder = "вставь строку Cookie с " + m.app.Registry.Host(name) + ": ***; ..."
+	m.input.Focus()
+	m.screen = screenCookieInput
+	m.status = "нужны свежие куки " + m.app.Registry.Label(name)
+	return textinput.Blink, true
+}
+
+// cookieSource is the source of the request that failed: the opened title, the link being read, or
+// the host the link belongs to.
+func (m *Model) cookieSource() string {
+	if m.src != nil {
+		return m.src.Name()
+	}
+	if m.link != "" {
+		if src, _, err := m.app.Registry.Resolve(m.link); err == nil {
+			return src.Name()
+		}
+	}
+	return ""
+}
+
+// retryAfterCookie restarts whatever the failed request was: the same download, the same title card
+// or the same volume list.
+func (m *Model) retryAfterCookie() tea.Cmd {
+	if m.resume != nil {
+		return m.startSelected(m.resume.labels, m.resume.chapters, m.resume.layout, m.resume.format)
+	}
+	if m.link == "" {
+		return nil
+	}
+	m.busy = true
+	if m.flow == "add" {
+		m.status = "читаю тайтл..."
+		return m.addTitle(m.link)
+	}
+	m.status = "читаю тома с сайта..."
+	return m.loadVolumes(m.link)
 }
 
 // ── commands ────────────────────────────────────────────────────────────────────────────────────
@@ -1002,8 +1106,11 @@ func (m *Model) View() string {
 	used := 3
 
 	if m.err != nil {
-		parts = append(parts, panel("ошибка", styleErr.Render(m.err.Error()), width, 3))
-		used += 3
+		// The message wraps instead of ending in an ellipsis: the half it dropped was the half
+		// saying what to do, and the panel grows to whatever the text needs.
+		body := m.errorLines(width, height-3-1-4)
+		parts = append(parts, panel("ошибка", strings.Join(body, "\n"), width, len(body)+2))
+		used += len(body) + 2
 	}
 	foot := m.footer()
 	if foot != "" {
@@ -1018,6 +1125,99 @@ func (m *Model) View() string {
 		parts = append(parts, fit(foot, width))
 	}
 	return strings.Join(parts, "\n")
+}
+
+// errorLines is the red block under the header: the wrapped message, the hint of what to press next,
+// and never more lines than leave the body at least four rows.
+func (m *Model) errorLines(width, room int) []string {
+	inner := width - 6
+	if inner < 8 {
+		inner = 8
+	}
+	wrapped := wrapText(m.err.Error(), inner)
+	if room > 1 && len(wrapped) > room {
+		wrapped = append(wrapped[:room-1], styleMuted.Render("…"))
+	}
+	out := make([]string, 0, len(wrapped))
+	for _, line := range wrapped {
+		if strings.TrimSpace(line) == "" {
+			out = append(out, "")
+			continue
+		}
+		out = append(out, styleErr.Render(line))
+	}
+	// The hint wraps too, and when it cannot fit whole it is dropped: the footer says the same, and a
+	// cut-off hint in the red block is the very thing this block stopped doing.
+	if hint := wrapText(m.errorHint(), inner); len(hint) > 0 && (room <= 0 || len(out)+len(hint) <= room) {
+		for _, line := range hint {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			out = append(out, styleWarn.Render(line))
+		}
+	}
+	return out
+}
+
+// errorHint is what the user can do about the message above: a refused request has a field to paste
+// fresh cookies into, everything else just goes back.
+func (m *Model) errorHint() string {
+	src := m.cookieSource()
+	if errors.Is(m.err, source.ErrCredentials) && src != "" {
+		return "enter - вставить свежие куки " + m.app.Registry.Label(src) + " и повторить"
+	}
+	return ""
+}
+
+// wrapText breaks a message into lines that fit the width, words first, keeping its own line breaks.
+func wrapText(text string, width int) []string {
+	var out []string
+	for _, paragraph := range strings.Split(text, "\n") {
+		words := strings.Fields(paragraph)
+		if len(words) == 0 {
+			out = append(out, "")
+			continue
+		}
+		line := ""
+		for _, word := range words {
+			switch {
+			case line == "":
+				line = word
+			case ansi.StringWidth(line)+1+ansi.StringWidth(word) <= width:
+				line += " " + word
+			default:
+				out = append(out, line)
+				line = word
+			}
+			for ansi.StringWidth(line) > width {
+				cut := cutWidth(line, width)
+				if cut == "" {
+					cut = string([]rune(line)[:1])
+				}
+				out = append(out, cut)
+				line = strings.TrimSpace(strings.TrimPrefix(line, cut))
+			}
+		}
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// cutWidth is the longest prefix of the line that fits the width.
+func cutWidth(line string, width int) string {
+	var out strings.Builder
+	used := 0
+	for _, r := range line {
+		step := ansi.StringWidth(string(r))
+		if used+step > width {
+			break
+		}
+		out.WriteRune(r)
+		used += step
+	}
+	return out.String()
 }
 
 func (m *Model) headerPanel(width int) string {
@@ -1068,6 +1268,9 @@ func (m *Model) footer() string {
 		screenPick:        "enter выбрать · esc в меню",
 	}
 	hint := hints[m.screen]
+	if m.err != nil && errors.Is(m.err, source.ErrCredentials) && m.cookieSource() != "" && m.screen != screenCookieInput {
+		hint = "enter вставить свежие куки и повторить · esc в меню"
+	}
 	if m.status != "" {
 		if hint != "" {
 			hint = m.status + " · " + hint
@@ -1539,7 +1742,10 @@ func (m *Model) viewCookieInput(width, height int) string {
 		styleMuted.Render("строка из DevTools: значение заголовка Cookie или сам заголовок"),
 		styleMuted.Render("можно вставить и cookies.txt из экспорта браузера"),
 	}
-	return panel(title, strings.Join(lines, "\n"), width, 8)
+	if m.fixCookie {
+		lines = append(lines, "", styleWarn.Render("старые куки с теми же именами заменятся, остальные в файле останутся"))
+	}
+	return panel(title, strings.Join(lines, "\n"), width, len(lines)+2)
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────────────────────

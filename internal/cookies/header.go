@@ -90,11 +90,16 @@ func headerFor(jar Jar, hosts ...string) string {
 }
 
 // SaveHeader normalizes a pasted header and writes it to the source's cookie file. The file holds
-// one line, so it can be edited by hand later.
+// one line, so it can be edited by hand later. The pasted cookies replace the ones with the same
+// names and leave the rest of the line alone: refreshing cf_clearance must not drop the login
+// cookies the site set months ago.
 func SaveHeader(path string, body []byte, hosts []string) (string, error) {
 	header, err := Normalize(body, hosts)
 	if err != nil {
 		return "", err
+	}
+	if previous := LoadHeader(path); previous != "" {
+		header = Combine(previous, header)
 	}
 	if err := os.MkdirAll(dir(path), 0o755); err != nil {
 		return "", err

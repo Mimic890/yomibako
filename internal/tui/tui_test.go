@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Mimic890/yomibako/internal/app"
@@ -170,4 +171,77 @@ func TestPendingSkipsRecordedVolumes(t *testing.T) {
 	if len(labels) != 1 || labels[0] != "2" || chapters != 4 {
 		t.Fatalf("pending is %v with %d chapters, want only volume 2 with 4 chapters", labels, chapters)
 	}
+}
+
+// The red block over the menu used to be one cut-off line: at forty columns the half saying what to
+// do was an ellipsis. The message wraps now and the block grows with it.
+func TestErrorBlockWrapsInsteadOfCutting(t *testing.T) {
+	model := testModel(t)
+	model.err = &source.CredentialsError{
+		Msg: "com-x: сайт просит пройти проверку браузера - свежие куки с com-x.life лежат в папке cookies/",
+	}
+	model.screen = screenDone
+
+	for _, size := range [][2]int{{40, 12}, {60, 20}, {100, 32}} {
+		model.width, model.height = size[0], size[1]
+		frame := model.View()
+		for _, line := range strings.Split(frame, "\n") {
+			if width := ansi.StringWidth(line); width > size[0]-1 {
+				t.Fatalf("%dx%d: line is %d wide: %q", size[0], size[1], width, line)
+			}
+			if strings.Contains(ansi.Strip(line), "…") && strings.Contains(ansi.Strip(line), "com-x.life") {
+				t.Fatalf("%dx%d: the message was cut: %q", size[0], size[1], line)
+			}
+		}
+		plain := strings.Join(strings.Fields(ansi.Strip(frame)), " ")
+		if !strings.Contains(plain, "com-x.life") {
+			t.Fatalf("%dx%d: the tail of the message is gone:\n%s", size[0], size[1], frame)
+		}
+		if strings.Count(frame, "\n") < 8 {
+			t.Fatalf("%dx%d: the error block did not grow: %q", size[0], size[1], frame)
+		}
+	}
+}
+
+// A refused request is the case the user can fix, so the block says enter and enter really opens the
+// field, and saving the cookies restarts the download that failed.
+func TestCredentialErrorOffersTheCookieField(t *testing.T) {
+	model := testModel(t)
+	model.width, model.height = 100, 32
+	model.err = &source.CredentialsError{Msg: "com-x: нужны свежие куки"}
+	model.screen = screenDone
+	if !strings.Contains(ansi.Strip(model.View()), "вставить свежие куки") {
+		t.Fatalf("no hint in the error block:\n%s", model.View())
+	}
+
+	model.handleKey(keyOf("enter"))
+	if model.screen != screenCookieInput {
+		t.Fatalf("enter on a refused request opened screen %d, want the cookie field", model.screen)
+	}
+	if model.inputFor != model.src.Name() {
+		t.Fatalf("the field belongs to %q, want %q", model.inputFor, model.src.Name())
+	}
+
+	model.fixCookie = true
+	model.resume = &retry{link: "x", labels: []string{"1"}, chapters: 4,
+		layout: build.LayoutVolumes, format: build.FormatEPUB}
+	model.screen = screenCookieInput
+	model.Update(cookieSavedMsg{name: model.src.Name(), count: 3})
+	if model.screen != screenProgress {
+		t.Fatalf("after saving the cookies the screen is %d, want the download again", model.screen)
+	}
+	if model.err != nil {
+		t.Fatalf("the error survived the retry: %v", model.err)
+	}
+}
+
+// keyOf builds the key message bubbletea sends for one name.
+func keyOf(name string) tea.KeyMsg {
+	switch name {
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	}
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
 }

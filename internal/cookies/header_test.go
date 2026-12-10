@@ -1,6 +1,10 @@
 package cookies
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestNormalizeHeader(t *testing.T) {
 	header, err := Normalize([]byte("Cookie: a=1; b=2;"), nil)
@@ -59,5 +63,24 @@ func TestSummary(t *testing.T) {
 	}
 	if count, _ := Summary(""); count != 0 {
 		t.Fatalf("empty header counted as %d", count)
+	}
+}
+
+// A fresh cf_clearance must replace the stale one and leave the login cookies the site set long ago
+// in the file, otherwise refreshing the timer drops the session.
+func TestSaveHeaderReplacesOnlyTheSameNames(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "com-x.txt")
+	if err := os.WriteFile(path, []byte("cf_clearance=old; session=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	header, err := SaveHeader(path, []byte("cf_clearance=fresh"), nil)
+	if err != nil {
+		t.Fatalf("SaveHeader: %v", err)
+	}
+	if header != "cf_clearance=fresh; session=keep" {
+		t.Fatalf("header = %q", header)
+	}
+	if onDisk := LoadHeader(path); onDisk != header {
+		t.Fatalf("file holds %q", onDisk)
 	}
 }

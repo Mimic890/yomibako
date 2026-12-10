@@ -1,6 +1,8 @@
 package app
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Mimic890/yomibako/internal/build"
@@ -40,5 +42,33 @@ func TestSelectUnknownLabel(t *testing.T) {
 	volumes := []build.Volume{volume("1", 1)}
 	if _, err := Select(volumes, []string{"9"}, false); err == nil {
 		t.Fatal("unknown label was accepted")
+	}
+}
+
+// Cookies read once at Open went stale in memory: the user fixed the file in another terminal, the
+// retry failed in a blink with the old header. Every request now re-reads the folder.
+func TestReloadCookiesPicksUpAnEditedFile(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cookies", "com-x.txt")
+	if err := os.WriteFile(path, []byte("cf_clearance=old; session=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Registry.Applied("comx"); got != "cf_clearance=old; session=keep" {
+		t.Fatalf("opened with %q", got)
+	}
+
+	if err := os.WriteFile(path, []byte("cf_clearance=fresh; session=keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.ReloadCookies()
+	if got := a.Registry.Applied("comx"); got != "cf_clearance=fresh; session=keep" {
+		t.Fatalf("after reload the source carries %q, want the edited file", got)
 	}
 }

@@ -17,8 +17,11 @@ import (
 	"github.com/Mimic890/yomibako/internal/source"
 )
 
-// ErrGuard is returned when the site answers with its JavaScript challenge instead of the page.
-var ErrGuard = fmt.Errorf("com-x: сайт просит пройти проверку браузера - положи свежие куки с com-x.life в папку cookies/")
+// ErrGuard is returned when the site answers with its JavaScript challenge instead of the page. It
+// matches source.ErrCredentials, so a caller can offer the cookie input instead of a dead end.
+var ErrGuard error = &source.CredentialsError{
+	Msg: "com-x: сайт просит пройти проверку браузера - положи свежие куки с com-x.life в папку cookies/",
+}
 
 // Client talks to com-x.life.
 type Client struct {

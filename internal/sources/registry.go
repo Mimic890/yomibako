@@ -24,21 +24,25 @@ var ErrNotURL = errors.New("нужна полная ссылка на тайтл
 // Registry is the set of sources the service can read from.
 type Registry struct {
 	byName map[string]source.Source
-	byHost map[string]string
-	order  []string
-	host   map[string]string
-	hosts  map[string][]string
-	label  map[string]string
+	// applied is the Cookie header each source was given last, so a caller can tell a reload that
+	// worked from one that quietly did nothing.
+	applied map[string]string
+	byHost  map[string]string
+	order   []string
+	host    map[string]string
+	hosts   map[string][]string
+	label   map[string]string
 }
 
 // New builds the registry from the configuration.
 func New(cfg config.Config) *Registry {
 	registry := &Registry{
-		byName: make(map[string]source.Source),
-		byHost: make(map[string]string),
-		host:   make(map[string]string),
-		hosts:  make(map[string][]string),
-		label:  make(map[string]string),
+		byName:  make(map[string]source.Source),
+		applied: make(map[string]string),
+		byHost:  make(map[string]string),
+		host:    make(map[string]string),
+		hosts:   make(map[string][]string),
+		label:   make(map[string]string),
 	}
 
 	novel := ranobelib.New()
@@ -162,8 +166,12 @@ func (r *Registry) SetSourceCookies(name, header string) {
 	}
 	if setter, ok := src.(interface{ SetCookies(string) }); ok {
 		setter.SetCookies(header)
+		r.applied[name] = header
 	}
 }
+
+// Applied is the Cookie header a source currently carries.
+func (r *Registry) Applied(name string) string { return r.applied[name] }
 
 // SetCookies gives every source the cookies that belong to its host.
 func (r *Registry) SetCookies(jar cookies.Jar) {

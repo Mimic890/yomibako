@@ -105,6 +105,7 @@ func (a *App) Plan(ctx context.Context, link string) (source.Source, source.Titl
 
 // PlanFor reads the volumes of a tracked title given by link or by name.
 func (a *App) PlanFor(ctx context.Context, input string) (source.Source, source.Title, []build.Volume, error) {
+	a.ReloadCookies()
 	tracked, src, err := a.Tracked(input)
 	if err != nil {
 		return nil, source.Title{}, nil, err
@@ -126,6 +127,7 @@ func (a *App) PlanFor(ctx context.Context, input string) (source.Source, source.
 
 // Title resolves a link to the source serving it and its title card.
 func (a *App) Title(ctx context.Context, link string) (source.Source, source.Title, error) {
+	a.ReloadCookies()
 	src, slug, err := a.Registry.Resolve(link)
 	if err != nil {
 		return nil, source.Title{}, err
@@ -335,6 +337,7 @@ type DownloadOptions struct {
 
 // Download builds the selected volumes in the chosen layout and records them in the state file.
 func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Result, error) {
+	a.ReloadCookies()
 	tracked, src, err := a.Tracked(opts.Link)
 	if err != nil {
 		return nil, err
@@ -515,6 +518,7 @@ func (a *App) Refresh(ctx context.Context, src source.Source, title *state.Title
 // Reports checks every tracked title. The source is looked up by name; a title whose source is not
 // registered is reported as an error instead of being skipped silently.
 func (a *App) Reports(ctx context.Context) []check.Report {
+	a.ReloadCookies()
 	reports := make([]check.Report, 0, len(a.State.Titles))
 	for _, title := range a.State.Titles {
 		src, ok := a.Registry.ByName(title.Source)
@@ -576,6 +580,15 @@ func (a *App) SetCookie(name string, body []byte) (int, error) {
 	a.Registry.SetSourceCookies(name, header)
 	count, _ := cookies.Summary(header)
 	return count, nil
+}
+
+// ReloadCookies re-reads the cookies folder and hands every source its header again. Cookies are
+// read once at Open, so a file the user edits in another terminal used to be ignored until the
+// utility restarted and a retry failed the same way in a blink. The folder is the truth.
+func (a *App) ReloadCookies() {
+	for _, src := range a.Registry.All() {
+		a.Registry.SetSourceCookies(src.Name(), a.sourceHeader(src.Name()))
+	}
 }
 
 // cookieHeader is what the source gets after the whole folder has been read.
