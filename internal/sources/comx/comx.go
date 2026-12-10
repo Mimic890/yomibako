@@ -34,6 +34,10 @@ func (s *Source) SetToken(string) {}
 // SetCookies implements the registry's cookie hook.
 func (s *Source) SetCookies(value string) { s.Client.SetCookies(value) }
 
+// SetCookieSaver implements the registry's hook: cookies the client earns by solving the gate are
+// handed back to the project, which writes them into the cookies folder.
+func (s *Source) SetCookieSaver(save func(header string)) { s.Client.SaveCookies = save }
+
 // Search is not exposed anywhere: titles are picked by the user from a link. It is kept because
 // the interface requires it, and it uses the site's own search page.
 func (s *Source) Search(ctx context.Context, query string, page int) (source.SearchResult, error) {

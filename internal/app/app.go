@@ -48,6 +48,9 @@ func Open(dir string) (*App, error) {
 	for _, src := range registry.All() {
 		registry.SetSourceCookies(src.Name(), application.sourceHeader(src.Name()))
 	}
+	// A source that solves its own gate keeps the trust cookies it gets; without this the work dies
+	// with the process and the next run starts from the challenge again.
+	registry.SetCookieSaver(application.persistCookies)
 	return application, nil
 }
 
@@ -589,6 +592,15 @@ func (a *App) ReloadCookies() {
 	for _, src := range a.Registry.All() {
 		a.Registry.SetSourceCookies(src.Name(), a.sourceHeader(src.Name()))
 	}
+}
+
+// persistCookies writes cookies a source earned itself into its file in the folder. The write is a
+// merge, so trust cookies are added or refreshed and the login session stays where it was.
+func (a *App) persistCookies(name, header string) {
+	if strings.TrimSpace(header) == "" {
+		return
+	}
+	_, _ = cookies.SaveHeader(a.Config.CookieFile(name), []byte(header), a.Registry.Hosts(name))
 }
 
 // cookieHeader is what the source gets after the whole folder has been read.

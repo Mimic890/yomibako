@@ -170,6 +170,17 @@ func (r *Registry) SetSourceCookies(name, header string) {
 	}
 }
 
+// SetCookieSaver gives every source that earns cookies of its own a way to store them: the source
+// reports the header it now sends, the caller writes it where the next run will read it.
+func (r *Registry) SetCookieSaver(save func(name, header string)) {
+	for name, src := range r.byName {
+		if setter, ok := src.(interface{ SetCookieSaver(func(string)) }); ok {
+			name := name
+			setter.SetCookieSaver(func(header string) { save(name, header) })
+		}
+	}
+}
+
 // Applied is the Cookie header a source currently carries.
 func (r *Registry) Applied(name string) string { return r.applied[name] }
 
