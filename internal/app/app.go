@@ -320,13 +320,30 @@ func (a *App) Tracked(input string) (*state.Title, source.Source, error) {
 	return partial, src, nil
 }
 
+// How a file that already exists is updated when the site has more chapters than the file holds.
+const (
+	// UpdateAppend adds only the missing chapters to the file.
+	UpdateAppend = "append"
+	// UpdateRebuild downloads the volume again and writes the file from scratch.
+	UpdateRebuild = "rebuild"
+)
+
+// ValidUpdate reports whether a mode name is one the pipeline knows.
+func ValidUpdate(mode string) bool {
+	return mode == UpdateAppend || mode == UpdateRebuild
+}
+
 // DownloadOptions describes one download.
 type DownloadOptions struct {
 	Link    string
 	Volumes []string
 	All     bool
-	Layout  string
-	Format  string
+	// New selects only the volumes that have chapters the files do not hold yet.
+	New    bool
+	Layout string
+	Format string
+	// Update is what to do with a file that already exists: append or rebuild.
+	Update string
 	// Force rebuilds volumes that are already recorded.
 	Force    bool
 	NoImages bool
@@ -367,6 +384,20 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 	if err != nil {
 		return nil, err
 	}
+	if opts.New {
+		planTitle := *tracked
+		planTitle.Layout = firstNonEmpty(opts.Layout, tracked.Layout)
+		fresh := make([]build.Volume, 0, len(selected))
+		for _, volume := range selected {
+			if len(check.Missing(planTitle, volume)) > 0 || !check.Recorded(planTitle, volume) {
+				fresh = append(fresh, volume)
+			}
+		}
+		if len(fresh) == 0 {
+			return nil, fmt.Errorf("новых глав нет: все файлы уже содержат всё, что есть на сайте")
+		}
+		selected = fresh
+	}
 
 	layout := firstNonEmpty(opts.Layout, tracked.Layout, DefaultLayout(src.Kind()))
 	if !validLayout(src.Kind(), layout) {
@@ -377,21 +408,24 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 		return nil, fmt.Errorf("формат %q не подходит для %s: %s", format, src.Kind(), strings.Join(build.Formats(src.Kind()), ", "))
 	}
 
-	prepared := pipeline.Expand(pipeline.Options{Title: title, Volumes: selected, Layout: layout})
-	if !opts.Force {
-		pending := make([]build.Volume, 0, len(prepared))
-		for _, unit := range prepared {
-			if a.Built(tracked, unit.Label) {
-				continue
-			}
-			pending = append(pending, unit)
-		}
-		prepared = pending
-		if len(prepared) == 0 {
-			return nil, fmt.Errorf("всё выбранное уже скачано и лежит на диске - пересобрать можно с --force")
-		}
+	update := firstNonEmpty(opts.Update, tracked.Update, UpdateAppend)
+	if !ValidUpdate(update) {
+		return nil, fmt.Errorf("неизвестный режим обновления %q: append или rebuild", update)
 	}
-
+	if opts.Force {
+		update = UpdateRebuild
+	}
+	planTitle := *tracked
+	planTitle.Layout = layout
+	items := a.plan(&planTitle, title, selected, layout, update)
+	if len(items) == 0 {
+		return nil, fmt.Errorf("всё выбранное уже скачано и лежит на диске - пересобрать можно с --force")
+	}
+	// Remember the mode, so the next download of this title starts from the same answer.
+	if tracked.Update != update {
+		tracked.Update = update
+		_ = a.Save()
+	}
 	covers := map[string]string{}
 	if coverSource, ok := src.(source.CoverSource); ok {
 		if found, err := coverSource.VolumeCovers(ctx, title.Slug); err == nil {
@@ -403,7 +437,7 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 		Source:        src,
 		Title:         title,
 		Volumes:       selected,
-		Units:         prepared,
+		Items:         items,
 		Covers:        covers,
 		Layout:        layout,
 		Format:        format,
@@ -426,17 +460,62 @@ func (a *App) Download(ctx context.Context, opts DownloadOptions) ([]pipeline.Re
 	return pipeline.Run(ctx, runOpts)
 }
 
-// Built says whether a volume needs no work: the state has a record for it and the file that record
-// points at is still on the disk. The state is the truth for what was downloaded and for the new
-// chapters check, but a file the user moved to the server and deleted locally has to be rebuilt,
-// otherwise "already downloaded" is a lie the disk flatly contradicts.
-func (a *App) Built(title *state.Title, label string) bool {
-	volume, recorded := title.Volume(label)
-	if !recorded {
-		return false
+// plan decides what has to be written for the selected volumes. A file that already exists and
+// only grew on the site is either appended to or rebuilt, according to the mode; a file that is
+// complete is skipped; a missing file is built again.
+func (a *App) plan(tracked *state.Title, title source.Title, selected []build.Volume, layout, update string) []pipeline.Unit {
+	units := make([]pipeline.Unit, 0, len(selected))
+	if layout == build.LayoutChapters || layout == build.LayoutVolumeChapters {
+		for _, volume := range selected {
+			for _, chapter := range volume.Chapters {
+				label := chapter.DisplayTitle
+				if a.Built(tracked, label) {
+					continue
+				}
+				units = append(units, pipeline.Unit{Volume: build.Volume{
+					Label:    label,
+					Display:  chapter.DisplayTitle,
+					Parent:   volume.Label,
+					Number:   volume.Number,
+					Chapters: []source.Chapter{chapter},
+				}})
+			}
+		}
+		return units
 	}
-	if volume.File == "" {
-		return false
+
+	for _, volume := range pipeline.Expand(pipeline.Options{Title: title, Volumes: selected, Layout: layout}) {
+		path, recorded := a.pathOf(tracked, volume.Label)
+		built := recorded && fileExists(path)
+		missing := check.Missing(*tracked, volume)
+		switch {
+		case !built:
+			// Nowhere to append to: the file is written as usual, in the place the record knew.
+			unit := pipeline.Unit{Volume: volume}
+			if recorded {
+				unit.Path = path
+			}
+			units = append(units, unit)
+		case len(missing) == 0:
+			// The file holds everything the site has.
+		case update == UpdateRebuild || !check.Known(*tracked, volume):
+			// A record written by an older version only counted chapters: guessing what is inside
+			// would risk dropping or doubling a chapter, so the volume is rebuilt instead.
+			units = append(units, pipeline.Unit{Volume: volume, Path: path})
+		default:
+			grown := volume
+			grown.Chapters = missing
+			units = append(units, pipeline.Unit{Volume: grown, Path: path, Merge: true})
+		}
+	}
+	return units
+}
+
+// pathOf is where the state says a label lives, whether or not the file is there.
+func (a *App) pathOf(title *state.Title, label string) (string, bool) {
+	volume, recorded := title.Volume(label)
+	if !recorded || volume.File == "" {
+		return "", false
 	}
 	path := volume.File
 	if !filepath.IsAbs(path) {
@@ -444,10 +523,24 @@ func (a *App) Built(title *state.Title, label string) bool {
 		if dir == "" {
 			dir = filepath.Join(a.Config.OutPath(), pipeline.SafeName(title.Name))
 		}
-		path = filepath.Join(dir, volume.File)
+		path = filepath.Join(dir, path)
 	}
+	return path, true
+}
+
+// fileExists reports whether a regular file is there.
+func fileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+// Built says whether a volume needs no work: the state has a record for it and the file that record
+// points at is still on the disk. The state is the truth for what was downloaded and for the new
+// chapters check, but a file the user moved to the server and deleted locally has to be rebuilt,
+// otherwise "already downloaded" is a lie the disk flatly contradicts.
+func (a *App) Built(title *state.Title, label string) bool {
+	path, recorded := a.pathOf(title, label)
+	return recorded && fileExists(path)
 }
 
 // firstNonEmpty returns the first value that is not blank.
@@ -474,16 +567,45 @@ func (a *App) record(src source.Source, title source.Title, layout, format strin
 		Format: format,
 		Dir:    dir,
 	})
-	entry.SetVolume(state.Volume{
+	volume := state.Volume{
 		Label:    result.Label,
 		Volume:   result.Parent,
 		Number:   result.Number,
 		Chapters: result.Chapters,
+		IDs:      result.IDs,
+		Pages:    result.Pages,
 		File:     relativeTo(dir, result.Path),
 		Size:     int64(result.Size),
-	})
+	}
+	if result.Merged {
+		// The file already held chapters; this run added more. The record has to describe the
+		// file as a whole, otherwise the next check would offer the old chapters again.
+		if old, ok := entry.Volume(result.Label); ok {
+			volume.Chapters = old.Chapters + result.Added
+			volume.IDs = mergeIDs(old.IDs, result.IDs)
+			volume.BuiltAt = old.BuiltAt
+		}
+	}
+	entry.SetVolume(volume)
 	entry.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	_ = a.Save()
+}
+
+// mergeIDs joins the chapter identities of an old record and the ones just added, keeping the
+// order and dropping repeats.
+func mergeIDs(old, added []string) []string {
+	seen := make(map[string]bool, len(old)+len(added))
+	out := make([]string, 0, len(old)+len(added))
+	for _, list := range [][]string{old, added} {
+		for _, id := range list {
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // relativeTo shortens a path to the title folder when the file is inside it.
@@ -524,6 +646,12 @@ func (a *App) Reports(ctx context.Context) []check.Report {
 	a.ReloadCookies()
 	reports := make([]check.Report, 0, len(a.State.Titles))
 	for _, title := range a.State.Titles {
+		if reason := check.SkipReason(title); reason != "" {
+			// A finished title is not asked about: the site would answer with the same chapters
+			// forever. The reason is kept so the screen can say why it is missing.
+			reports = append(reports, check.Report{Title: title, Skipped: reason})
+			continue
+		}
 		src, ok := a.Registry.ByName(title.Source)
 		if !ok {
 			reports = append(reports, check.Report{Title: title, Err: fmt.Errorf("источник %q не настроен", title.Source)})
@@ -691,6 +819,17 @@ func (a *App) ClearCookie(name string) error {
 	}
 	a.Registry.SetSourceCookies(name, a.cookieHeader(name))
 	return nil
+}
+
+// SetEnded stores the user's own verdict on whether a title is finished. nil hands the decision
+// back to the site.
+func (a *App) SetEnded(sourceName, slug string, ended *bool) bool {
+	title := a.State.Find(sourceName, slug)
+	if title == nil {
+		return false
+	}
+	title.Ended = ended
+	return true
 }
 
 // Forget drops a title from the state file. The downloaded files are left alone.

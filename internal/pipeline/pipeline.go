@@ -25,9 +25,9 @@ type Options struct {
 	Layout string
 	// Format is the file format to write: epub or cbz.
 	Format string
-	// Units, when set, are exactly the files to build: the caller has already expanded the layout
-	// and dropped what is on disk.
-	Units         []build.Volume
+	// Items, when set, are exactly the files to write: the caller has already expanded the layout,
+	// dropped what is on disk and decided which of them grow by a few chapters.
+	Items         []Unit
 	OutDir        string
 	IncludeImages bool
 	Progress      func(format string, args ...any)
@@ -41,6 +41,16 @@ type Options struct {
 	OnBytes func(bytes int)
 }
 
+// Unit is one file to write: a whole volume, a single chapter, or a file that already exists and
+// has to grow by the chapters of Volume.
+type Unit struct {
+	Volume build.Volume
+	// Path is where the file must end up. Empty means the layout decides.
+	Path string
+	// Merge says the file at Path already exists and only Volume.Chapters have to be added to it.
+	Merge bool
+}
+
 // Result is one written file.
 type Result struct {
 	Label string
@@ -48,11 +58,16 @@ type Result struct {
 	Parent   string
 	Number   int
 	Chapters int
+	// Added is how many chapters this run fetched: for a merge it is less than Chapters.
+	Added    int
+	IDs      []string
 	Pages    int
 	Path     string
 	Size     int
 	Warnings []string
 	Duration time.Duration
+	// Merged says the file already existed and the chapters were added to it.
+	Merged bool
 }
 
 // Expand turns the selected volumes into the units that become files: the layout decides whether a
@@ -84,13 +99,18 @@ func Expand(opts Options) []build.Volume {
 	}
 }
 
-// unitsOf is what is actually built: the caller's units when it filtered them, or the layout
+// unitsOf is what is actually written: the caller's units when it planned them, or the layout
 // expanded over the selected volumes.
-func unitsOf(opts Options) []build.Volume {
-	if opts.Units != nil {
-		return opts.Units
+func unitsOf(opts Options) []Unit {
+	if opts.Items != nil {
+		return opts.Items
 	}
-	return Expand(opts)
+	volumes := Expand(opts)
+	units := make([]Unit, 0, len(volumes))
+	for _, volume := range volumes {
+		units = append(units, Unit{Volume: volume})
+	}
+	return units
 }
 
 // Run builds everything selected, one file at a time.
@@ -113,21 +133,21 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 
 	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
-	for index, volume := range planned {
+	for index, unit := range planned {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
+		volume := unit.Volume
 		started := time.Now()
 		if opts.OnUnit != nil {
 			opts.OnUnit(index+1, len(planned), volume)
 		}
-		logx.Infof("%s: сборка, глав %d", build.Display(volume), len(volume.Chapters))
 
 		coverURL := opts.Covers[volume.Label]
 		if coverURL == "" {
 			coverURL = opts.Title.CoverURL
 		}
-		built, err := build.BuildVolume(ctx, build.Options{
+		buildOpts := build.Options{
 			Source:        novel,
 			Title:         opts.Title,
 			Volume:        volume,
@@ -136,32 +156,67 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 			Progress:      progress,
 			OnChapter:     opts.OnChapter,
 			OnBytes:       opts.OnBytes,
-		})
+		}
+
+		result := Result{
+			Label:  volume.Label,
+			Parent: volume.Parent,
+			Number: volume.Number,
+			IDs:    build.ChapterKeys(volume.Chapters),
+			Merged: unit.Merge,
+		}
+		if unit.Merge {
+			logx.Infof("%s: дозапись, глав %d", build.Display(volume), len(volume.Chapters))
+			update, err := build.AppendVolume(ctx, buildOpts, unit.Path)
+			if err != nil {
+				return results, fmt.Errorf("%s: %w", build.Display(volume), err)
+			}
+			logx.Infof("%s: дописано глав %d, %s", build.Display(volume), update.Added, time.Since(started).Round(time.Second))
+			result.Path = unit.Path
+			result.Added = update.Added
+			result.Chapters = update.Added
+			result.Warnings = update.Warnings
+			result.Size = fileSize(unit.Path)
+			result.Duration = time.Since(started)
+			results = append(results, result)
+			if opts.OnVolume != nil {
+				opts.OnVolume(len(results), len(planned), result)
+			}
+			continue
+		}
+
+		logx.Infof("%s: сборка, глав %d", build.Display(volume), len(volume.Chapters))
+		built, err := build.BuildVolume(ctx, buildOpts)
 		if err != nil {
 			return results, fmt.Errorf("%s: %w", build.Display(volume), err)
 		}
 
-		path, err := writeFile(opts, volume, "epub", built.Bytes)
+		path, err := writeFile(opts, unit, "epub", built.Bytes)
 		if err != nil {
 			return results, err
 		}
 
 		logx.Infof("%s: готово, %s, %s", build.Display(volume), HumanSize(len(built.Bytes)), time.Since(started).Round(time.Second))
-		results = append(results, Result{
-			Label:    volume.Label,
-			Parent:   volume.Parent,
-			Number:   volume.Number,
-			Chapters: len(volume.Chapters),
-			Path:     path,
-			Size:     len(built.Bytes),
-			Warnings: built.Warnings,
-			Duration: time.Since(started),
-		})
+		result.Path = path
+		result.Size = len(built.Bytes)
+		result.Chapters = len(volume.Chapters)
+		result.Added = len(volume.Chapters)
+		result.Warnings = built.Warnings
+		result.Duration = time.Since(started)
+		results = append(results, result)
 		if opts.OnVolume != nil {
-			opts.OnVolume(len(results), len(planned), results[len(results)-1])
+			opts.OnVolume(len(results), len(planned), result)
 		}
 	}
 	return results, nil
+}
+
+// fileSize is the size of a file that was updated in place, zero when it cannot be read.
+func fileSize(path string) int {
+	if info, err := os.Stat(path); err == nil {
+		return int(info.Size())
+	}
+	return 0
 }
 
 func runManga(ctx context.Context, opts Options) ([]Result, error) {
@@ -180,49 +235,76 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 	}
 	planned := unitsOf(opts)
 	results := make([]Result, 0, len(planned))
-	for index, volume := range planned {
+	for index, unit := range planned {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
+		volume := unit.Volume
 		started := time.Now()
 		if opts.OnUnit != nil {
 			opts.OnUnit(index+1, len(planned), volume)
 		}
 		label := build.Display(volume)
-		logx.Infof("%s: сборка, глав %d", label, len(volume.Chapters))
 
-		path, err := targetPath(opts, volume, format)
-		if err != nil {
-			return results, err
-		}
-		built, err := build.BuildComicVolume(ctx, build.VolumeOptions{
+		buildOpts := build.VolumeOptions{
 			Source:    manga,
 			Title:     opts.Title,
 			Volume:    volume,
 			CoverURL:  opts.Covers[volume.Label],
-			Path:      path,
 			Progress:  progress,
 			Format:    format,
 			OnChapter: opts.OnChapter,
 			OnBytes:   opts.OnBytes,
-		})
+		}
+		result := Result{
+			Label:  volume.Label,
+			Parent: volume.Parent,
+			Number: volume.Number,
+			IDs:    build.ChapterKeys(volume.Chapters),
+			Merged: unit.Merge,
+		}
+
+		if unit.Merge {
+			logx.Infof("%s: дозапись, глав %d", label, len(volume.Chapters))
+			update, err := build.AppendComicVolume(ctx, buildOpts, unit.Path)
+			if err != nil {
+				return results, fmt.Errorf("%s: %w", label, err)
+			}
+			logx.Infof("%s: дописано глав %d, страниц %d", label, update.Added, update.Pages)
+			result.Path = unit.Path
+			result.Added = update.Added
+			result.Chapters = update.Added
+			result.Pages = update.Pages
+			result.Size = fileSize(unit.Path)
+			result.Duration = time.Since(started)
+			results = append(results, result)
+			if opts.OnVolume != nil {
+				opts.OnVolume(len(results), len(planned), result)
+			}
+			continue
+		}
+
+		logx.Infof("%s: сборка, глав %d", label, len(volume.Chapters))
+		path, err := targetPath(opts, unit, format)
+		if err != nil {
+			return results, err
+		}
+		buildOpts.Path = path
+		built, err := build.BuildComicVolume(ctx, buildOpts)
 		if err != nil {
 			return results, fmt.Errorf("%s: %w", label, err)
 		}
 
 		logx.Infof("%s: готово, глав %d, страниц %d, %s", label, built.Chapters, built.Pages, HumanSize(int(built.Size)))
-		results = append(results, Result{
-			Label:    volume.Label,
-			Parent:   volume.Parent,
-			Number:   volume.Number,
-			Chapters: built.Chapters,
-			Pages:    built.Pages,
-			Path:     path,
-			Size:     int(built.Size),
-			Duration: time.Since(started),
-		})
+		result.Path = path
+		result.Chapters = built.Chapters
+		result.Added = built.Chapters
+		result.Pages = built.Pages
+		result.Size = int(built.Size)
+		result.Duration = time.Since(started)
+		results = append(results, result)
 		if opts.OnVolume != nil {
-			opts.OnVolume(len(results), len(planned), results[len(results)-1])
+			opts.OnVolume(len(results), len(planned), result)
 		}
 	}
 	return results, nil
@@ -235,7 +317,14 @@ func TitleDir(opts Options) string {
 
 // targetPath decides where a file goes and creates the folders. A title owns one folder; inside it
 // the layout decides whether files sit flat, in volume folders, or one file per chapter.
-func targetPath(opts Options, volume build.Volume, format string) (string, error) {
+func targetPath(opts Options, unit Unit, format string) (string, error) {
+	if unit.Path != "" {
+		if err := os.MkdirAll(filepath.Dir(unit.Path), 0o755); err != nil {
+			return "", err
+		}
+		return unit.Path, nil
+	}
+	volume := unit.Volume
 	dir := TitleDir(opts)
 	name := ""
 	switch opts.Layout {
@@ -258,8 +347,8 @@ func targetPath(opts Options, volume build.Volume, format string) (string, error
 	return filepath.Join(dir, name), nil
 }
 
-func writeFile(opts Options, volume build.Volume, format string, data []byte) (string, error) {
-	path, err := targetPath(opts, volume, format)
+func writeFile(opts Options, unit Unit, format string, data []byte) (string, error) {
+	path, err := targetPath(opts, unit, format)
 	if err != nil {
 		return "", err
 	}

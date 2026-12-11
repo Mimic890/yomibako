@@ -52,57 +52,14 @@ type comicSection struct {
 // makes one book out of one file, so a volume has to be a single archive to be a single entry with
 // its own poster; chapters stay apart only inside the archive.
 func BuildComicVolume(ctx context.Context, opts VolumeOptions) (VolumeResult, error) {
-	progress := opts.Progress
-	if progress == nil {
-		progress = func(string, ...any) {}
-	}
 	if len(opts.Volume.Chapters) == 0 {
 		return VolumeResult{}, fmt.Errorf("%s: в томе нет глав", Display(opts.Volume))
 	}
 
-	// The cover is the first page: BookOrbit takes the first image of a CBZ as the book cover, and
-	// a volume poster in front of the pages reads naturally too.
-	var cover source.Image
-	if opts.CoverPath != "" {
-		if body, err := os.ReadFile(opts.CoverPath); err == nil && len(body) > 0 {
-			mediaType := imgutil.Detect(body)
-			cover = source.Image{
-				URL:       opts.CoverPath,
-				FileName:  "cover." + imgutil.Extension(mediaType),
-				MediaType: mediaType,
-				Bytes:     body,
-			}
-		}
-	}
-	if cover.Bytes == nil && opts.CoverURL != "" {
-		if fetched, err := opts.Source.FetchImage(ctx, opts.CoverURL); err == nil {
-			cover = fetched
-		}
-	}
-
-	sections := make([]comicSection, 0, len(opts.Volume.Chapters))
-	for index, chapter := range opts.Volume.Chapters {
-		if err := ctx.Err(); err != nil {
-			return VolumeResult{}, err
-		}
-		progress("%s: %s", Display(opts.Volume), chapter.DisplayTitle)
-		if opts.OnChapter != nil {
-			opts.OnChapter(index+1, len(opts.Volume.Chapters))
-		}
-		pages, err := opts.Source.Pages(ctx, opts.Title.Slug, chapter)
-		if err != nil {
-			return VolumeResult{}, fmt.Errorf("%s: %w", chapter.DisplayTitle, err)
-		}
-		if opts.OnBytes != nil {
-			weighed := 0
-			for _, page := range pages {
-				weighed += len(page.Bytes)
-			}
-			opts.OnBytes(weighed)
-		}
-		if len(pages) > 0 {
-			sections = append(sections, comicSection{Title: chapter.DisplayTitle, Pages: pages})
-		}
+	cover := comicCover(ctx, opts)
+	sections, err := comicSections(ctx, opts)
+	if err != nil {
+		return VolumeResult{}, err
 	}
 	if len(sections) == 0 {
 		return VolumeResult{}, fmt.Errorf("%s: нет страниц", Display(opts.Volume))
@@ -135,18 +92,7 @@ func writeComicCBZ(opts VolumeOptions, cover source.Image, sections []comicSecti
 	}
 	defer file.Close()
 
-	meta := cbz.Meta{
-		Title:    Display(opts.Volume),
-		Series:   opts.Title.Title,
-		Number:   opts.Volume.Number,
-		Volume:   opts.Volume.Number,
-		Summary:  opts.Title.Description,
-		Writer:   opts.Title.Authors,
-		Genre:    opts.Title.Genres,
-		Language: "ru",
-		Manga:    true,
-	}
-	if err := cbz.Write(file, pages, meta); err != nil {
+	if err := cbz.Write(file, pages, comicMeta(opts)); err != nil {
 		return VolumeResult{}, err
 	}
 	if err := file.Close(); err != nil {
@@ -169,27 +115,7 @@ func writeComicCBZ(opts VolumeOptions, cover source.Image, sections []comicSecti
 // writeComicEPUB writes the same pages as an EPUB: one chapter per source chapter, one picture per
 // page. readers that prefer EPUB get the same book, and BookOrbit still shows the cover.
 func writeComicEPUB(opts VolumeOptions, cover source.Image, sections []comicSection) (VolumeResult, error) {
-	images := make([]epub.Image, 0, 256)
-	chapters := make([]epub.Chapter, 0, len(sections))
-	index := 0
-
-	for _, section := range sections {
-		var body strings.Builder
-		for _, page := range section.Pages {
-			ext := imgutil.Extension(page.MediaType)
-			if ext == "" {
-				continue
-			}
-			index++
-			name := fmt.Sprintf("%03d.%s", index, ext)
-			images = append(images, epub.Image{FileName: name, MediaType: page.MediaType, Bytes: page.Bytes})
-			fmt.Fprintf(&body, `<p><img src="../images/%s" alt="%s"/></p>`+"\n", name, html.EscapeString(section.Title))
-		}
-		if body.Len() == 0 {
-			continue
-		}
-		chapters = append(chapters, epub.Chapter{Title: section.Title, HTML: body.String()})
-	}
+	chapters, images, pages := comicDocs(sections)
 	if len(chapters) == 0 {
 		return VolumeResult{}, fmt.Errorf("%s: нет страниц", Display(opts.Volume))
 	}
@@ -225,9 +151,108 @@ func writeComicEPUB(opts VolumeOptions, cover source.Image, sections []comicSect
 	}
 	return VolumeResult{
 		Path:     opts.Path,
-		Pages:    index,
+		Pages:    pages,
 		Chapters: len(chapters),
 		Size:     int64(len(data)),
 		Format:   FormatEPUB,
 	}, nil
+}
+
+// comicCover is the first page of a volume: its own poster when the source has one, or a local
+// file when the caller supplies it. BookOrbit takes the first image of a CBZ as the book cover.
+func comicCover(ctx context.Context, opts VolumeOptions) source.Image {
+	var cover source.Image
+	if opts.CoverPath != "" {
+		if body, err := os.ReadFile(opts.CoverPath); err == nil && len(body) > 0 {
+			mediaType := imgutil.Detect(body)
+			cover = source.Image{
+				URL:       opts.CoverPath,
+				FileName:  "cover." + imgutil.Extension(mediaType),
+				MediaType: mediaType,
+				Bytes:     body,
+			}
+		}
+	}
+	if cover.Bytes == nil && opts.CoverURL != "" {
+		if fetched, err := opts.Source.FetchImage(ctx, opts.CoverURL); err == nil {
+			cover = fetched
+		}
+	}
+	return cover
+}
+
+// comicSections fetches the pages of every chapter of a volume, in reading order.
+func comicSections(ctx context.Context, opts VolumeOptions) ([]comicSection, error) {
+	progress := opts.Progress
+	if progress == nil {
+		progress = func(string, ...any) {}
+	}
+	sections := make([]comicSection, 0, len(opts.Volume.Chapters))
+	for index, chapter := range opts.Volume.Chapters {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		progress("%s: %s", Display(opts.Volume), chapter.DisplayTitle)
+		if opts.OnChapter != nil {
+			opts.OnChapter(index+1, len(opts.Volume.Chapters))
+		}
+		pages, err := opts.Source.Pages(ctx, opts.Title.Slug, chapter)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", chapter.DisplayTitle, err)
+		}
+		if opts.OnBytes != nil {
+			weighed := 0
+			for _, page := range pages {
+				weighed += len(page.Bytes)
+			}
+			opts.OnBytes(weighed)
+		}
+		if len(pages) > 0 {
+			sections = append(sections, comicSection{Title: chapter.DisplayTitle, Pages: pages})
+		}
+	}
+	return sections, nil
+}
+
+// comicMeta is the ComicInfo.xml a comic volume carries.
+func comicMeta(opts VolumeOptions) cbz.Meta {
+	return cbz.Meta{
+		Title:    Display(opts.Volume),
+		Series:   opts.Title.Title,
+		Number:   opts.Volume.Number,
+		Volume:   opts.Volume.Number,
+		Summary:  opts.Title.Description,
+		Writer:   opts.Title.Authors,
+		Genre:    opts.Title.Genres,
+		Language: "ru",
+		Manga:    true,
+	}
+}
+
+// comicDocs turns page sections into EPUB chapters: one chapter per source chapter, one picture per
+// page. Image names are plain numbers, and a merge renames the ones that collide with a file the
+// book already holds.
+func comicDocs(sections []comicSection) ([]epub.Chapter, []epub.Image, int) {
+	images := make([]epub.Image, 0, 256)
+	chapters := make([]epub.Chapter, 0, len(sections))
+	index := 0
+
+	for _, section := range sections {
+		var body strings.Builder
+		for _, page := range section.Pages {
+			ext := imgutil.Extension(page.MediaType)
+			if ext == "" {
+				continue
+			}
+			index++
+			name := fmt.Sprintf("%03d.%s", index, ext)
+			images = append(images, epub.Image{FileName: name, MediaType: page.MediaType, Bytes: page.Bytes})
+			fmt.Fprintf(&body, `<p><img src="../images/%s" alt="%s"/></p>`+"\n", name, html.EscapeString(section.Title))
+		}
+		if body.Len() == 0 {
+			continue
+		}
+		chapters = append(chapters, epub.Chapter{Title: section.Title, HTML: body.String()})
+	}
+	return chapters, images, index
 }

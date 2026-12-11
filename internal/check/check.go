@@ -8,6 +8,7 @@ package check
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -19,6 +20,8 @@ type Update struct {
 	Label string
 	Have  int
 	Site  int
+	// Missing is how many chapters of the volume are not inside the file yet.
+	Missing int
 }
 
 // Report is the result for one title.
@@ -29,40 +32,91 @@ type Report struct {
 	// Site is how many volumes the source has in total, for a summary line.
 	Site    int
 	Updated []Update
+	// Skipped is why the title was not asked at all, for example that it is finished.
+	Skipped string
 	Err     error
 }
 
 // Check inspects one tracked title.
 func Check(ctx context.Context, src source.Source, title state.Title) Report {
-	report := Report{Title: title, Source: src}
-
 	chapters, err := src.Chapters(ctx, title.Slug)
 	if err != nil {
-		report.Err = err
-		return report
+		return Report{Title: title, Source: src, Err: err}
 	}
 	volumes, err := build.PlanVolumes(src.Kind(), chapters)
 	if err != nil {
-		report.Err = err
-		return report
+		return Report{Title: title, Source: src, Err: err}
 	}
-	report.Site = len(volumes)
+	return FromVolumes(src, title, volumes)
+}
 
+// FromVolumes builds the report out of volumes that are already known, without asking the site
+// again: after a download the news list has to be refreshed, and the volumes the title was just
+// planned from are exactly what the site said a moment ago.
+func FromVolumes(src source.Source, title state.Title, volumes []build.Volume) Report {
+	report := Report{Title: title, Source: src, Site: len(volumes)}
 	for _, volume := range volumes {
-		recorded, ok := title.Downloaded(volume.Label)
-		if !ok {
+		if !Recorded(title, volume) {
 			report.New = append(report.New, volume)
 			continue
 		}
-		if recorded < len(volume.Chapters) {
-			report.Updated = append(report.Updated, Update{
-				Label: volume.Label,
-				Have:  recorded,
-				Site:  len(volume.Chapters),
-			})
+		missing := Missing(title, volume)
+		if len(missing) == 0 {
+			continue
 		}
+		report.Updated = append(report.Updated, Update{
+			Label:   volume.Label,
+			Have:    len(volume.Chapters) - len(missing),
+			Site:    len(volume.Chapters),
+			Missing: len(missing),
+		})
 	}
 	return report
+}
+
+// recordedLabel is the label a volume is stored under: in a one-file-per-chapter layout every
+// chapter file carries its own label and its volume in Volume, while a whole title in one file
+// lives under "single" whatever volumes the site lists.
+func recordedLabel(layout, label string) string {
+	if layout == build.LayoutSingle {
+		return "single"
+	}
+	return label
+}
+
+// Recorded says whether the state has any file for a volume.
+func Recorded(title state.Title, volume build.Volume) bool {
+	return len(title.Entries(recordedLabel(title.Layout, volume.Label))) > 0
+}
+
+// Missing lists the chapters of a volume that are not inside the recorded files yet. An old record
+// that only counted chapters cannot say which ones it holds, so everything after the count is
+// taken as missing; the caller rebuilds such a file instead of appending to it.
+func Missing(title state.Title, volume build.Volume) []source.Chapter {
+	label := recordedLabel(title.Layout, volume.Label)
+	ids, known := title.ChapterIDs(label)
+	if !known {
+		have, recorded := title.Downloaded(label)
+		if !recorded || have >= len(volume.Chapters) {
+			return nil
+		}
+		return volume.Chapters[have:]
+	}
+	out := make([]source.Chapter, 0, 4)
+	for _, chapter := range volume.Chapters {
+		if ids[build.ChapterKey(chapter)] {
+			continue
+		}
+		out = append(out, chapter)
+	}
+	return out
+}
+
+// Known says whether the state knows which chapters a volume holds. A record written by an older
+// version only knows how many, and a file like that must be rebuilt rather than appended to.
+func Known(title state.Title, volume build.Volume) bool {
+	_, known := title.ChapterIDs(recordedLabel(title.Layout, volume.Label))
+	return known
 }
 
 // HasNews reports whether the title has anything not downloaded yet.
@@ -70,10 +124,25 @@ func (r Report) HasNews() bool {
 	return len(r.New) > 0 || len(r.Updated) > 0
 }
 
+// NewsLabels lists the volumes that are new or have grown: what a download of the news picks.
+func (r Report) NewsLabels() []string {
+	labels := make([]string, 0, len(r.New)+len(r.Updated))
+	for _, volume := range r.New {
+		labels = append(labels, volume.Label)
+	}
+	for _, update := range r.Updated {
+		labels = append(labels, update.Label)
+	}
+	return labels
+}
+
 // Summary is a one-line description of what is new, empty when nothing is.
 func (r Report) Summary() string {
 	if r.Err != nil {
 		return "ошибка: " + r.Err.Error()
+	}
+	if r.Skipped != "" {
+		return r.Skipped
 	}
 	if !r.HasNews() {
 		return "нового нет"
@@ -110,4 +179,46 @@ func labels(volumes []build.Volume) string {
 		out += volume.Label
 	}
 	return out
+}
+
+// SkipReason says why a title needs no checking, or an empty string when it does. A finished title
+// is not asked about at all: the site would answer with the same chapters forever, and every check
+// would spend a request on it.
+func SkipReason(title state.Title) string {
+	if title.Ended != nil {
+		if *title.Ended {
+			return "завершён, задано вручную"
+		}
+		return ""
+	}
+	if Finished(title.Status) {
+		return "завершён"
+	}
+	return ""
+}
+
+// Ended reports whether a title is finished, taking the user's own verdict over the site's.
+func Ended(title state.Title) bool {
+	return SkipReason(title) != ""
+}
+
+// Finished reads the source's own status text. Sources write it in their own words and their own
+// language, so the wording is matched loosely; anything unrecognised counts as ongoing, because a
+// missed check costs more than an extra request.
+func Finished(status string) bool {
+	value := strings.ToLower(strings.TrimSpace(status))
+	if value == "" {
+		return false
+	}
+	for _, negation := range []string{"не заверш", "not complete", "not finished"} {
+		if strings.Contains(value, negation) {
+			return false
+		}
+	}
+	for _, word := range []string{"заверш", "законч", "окончен", "completed", "complete", "finished"} {
+		if strings.Contains(value, word) {
+			return true
+		}
+	}
+	return false
 }

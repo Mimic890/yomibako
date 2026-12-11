@@ -22,7 +22,7 @@ func TestTargetPathLayouts(t *testing.T) {
 	}
 	for layout, want := range cases {
 		opts.Layout = layout
-		got, err := targetPath(opts, volume, "epub")
+		got, err := targetPath(opts, Unit{Volume: volume}, "epub")
 		if err != nil {
 			t.Fatalf("%s: %v", layout, err)
 		}

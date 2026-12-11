@@ -22,6 +22,11 @@ type Volume struct {
 	Volume   string `json:"volume,omitempty"`
 	Number   int    `json:"number,omitempty"`
 	Chapters int    `json:"chapters"`
+	// IDs are the chapters the file holds, in reading order. A count alone cannot say which
+	// chapters are missing from a file that grew on the site.
+	IDs []string `json:"ids,omitempty"`
+	// Pages is how many page images a comic file holds.
+	Pages int `json:"pages,omitempty"`
 	// File is the path of the built file, relative to the title directory when possible.
 	File    string `json:"file,omitempty"`
 	Size    int64  `json:"size,omitempty"`
@@ -36,6 +41,12 @@ type Title struct {
 	Kind   string `json:"kind"`
 	// Status is the source's own state of the title: ongoing, completed or unknown.
 	Status string `json:"status,omitempty"`
+	// Ended is the user's own verdict on whether the title is finished. It wins over the site,
+	// which sometimes calls a title completed too early or keeps it ongoing forever. nil means the
+	// site decides.
+	Ended *bool `json:"ended,omitempty"`
+	// Update is the last chosen way to update a file that already exists: append or rebuild.
+	Update string `json:"update,omitempty"`
 	// Layout and Format describe how the title is stored: volumes, chapters or single, and epub or
 	// cbz. They are kept so a later download of the same title uses the same shape.
 	Layout string `json:"layout,omitempty"`
@@ -166,6 +177,35 @@ func (t *Title) Volume(label string) (Volume, bool) {
 		}
 	}
 	return Volume{}, false
+}
+
+// Entries lists the recorded files that make up a volume: the volume file itself, or every chapter
+// file of a volume when the title is stored chapter by chapter.
+func (t *Title) Entries(volumeLabel string) []Volume {
+	out := make([]Volume, 0, 4)
+	for _, volume := range t.Volumes {
+		if volume.Label == volumeLabel || volume.Volume == volumeLabel {
+			out = append(out, volume)
+		}
+	}
+	return out
+}
+
+// ChapterIDs collects the chapter identities recorded for a volume and says whether they are known
+// at all. A record written by an older version only counted chapters, and then the caller has to
+// rebuild the file instead of guessing what is inside.
+func (t *Title) ChapterIDs(volumeLabel string) (map[string]bool, bool) {
+	ids := make(map[string]bool, 64)
+	known := false
+	for _, volume := range t.Entries(volumeLabel) {
+		if len(volume.IDs) > 0 {
+			known = true
+		}
+		for _, id := range volume.IDs {
+			ids[id] = true
+		}
+	}
+	return ids, known
 }
 
 // Downloaded says how many chapters of a volume are on disk, whichever layout the title uses: a

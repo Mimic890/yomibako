@@ -178,6 +178,22 @@ func Formats(kind source.Kind) []string {
 	return []string{FormatEPUB}
 }
 
+// ChapterKey is how a chapter is recognised later: the source's index plus its own reference. A
+// bare count of chapters cannot tell which ones a file already holds, and a ref alone moves when a
+// translation is re-uploaded.
+func ChapterKey(chapter source.Chapter) string {
+	return strconv.FormatFloat(chapter.Index, 'f', -1, 64) + "|" + chapter.Ref
+}
+
+// ChapterKeys maps chapters to the identities stored in the state file.
+func ChapterKeys(chapters []source.Chapter) []string {
+	keys := make([]string, 0, len(chapters))
+	for _, chapter := range chapters {
+		keys = append(keys, ChapterKey(chapter))
+	}
+	return keys
+}
+
 // Variants counts every translation variant of every chapter, which is the number a reader that
 // lists each variant shows.
 func Variants(chapters []source.Chapter) int {
@@ -230,57 +246,10 @@ type Result struct {
 
 // BuildVolume downloads every chapter of a volume and renders it as an EPUB.
 func BuildVolume(ctx context.Context, opts Options) (Result, error) {
-	progress := opts.Progress
-	if progress == nil {
-		progress = func(string, ...any) {}
+	chapters, images, warnings, err := collectChapters(ctx, opts)
+	if err != nil {
+		return Result{}, err
 	}
-
-	chapters := make([]epub.Chapter, 0, len(opts.Volume.Chapters))
-	images := make([]epub.Image, 0, 16)
-	seenImages := make(map[string]struct{})
-	var warnings []string
-
-	for i, chapter := range opts.Volume.Chapters {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		progress("[%d/%d] %s", i+1, len(opts.Volume.Chapters), chapter.DisplayTitle)
-		if opts.OnChapter != nil {
-			opts.OnChapter(i+1, len(opts.Volume.Chapters))
-		}
-
-		content, err := opts.Source.Chapter(ctx, opts.Title.Slug, chapter)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s: %v", chapter.DisplayTitle, err))
-			continue
-		}
-		if strings.TrimSpace(content.HTML) == "" {
-			warnings = append(warnings, fmt.Sprintf("%s: пустая глава", chapter.DisplayTitle))
-			continue
-		}
-
-		chapters = append(chapters, epub.Chapter{Title: content.Title, HTML: content.HTML})
-
-		weighed := len(content.HTML)
-		for _, image := range content.Images {
-			weighed += len(image.Bytes)
-		}
-		if opts.OnBytes != nil {
-			opts.OnBytes(weighed)
-		}
-
-		if !opts.IncludeImages {
-			continue
-		}
-		for _, image := range content.Images {
-			if _, ok := seenImages[image.FileName]; ok {
-				continue
-			}
-			seenImages[image.FileName] = struct{}{}
-			images = append(images, epub.Image{FileName: image.FileName, MediaType: image.MediaType, Bytes: image.Bytes})
-		}
-	}
-
 	if len(chapters) == 0 {
 		return Result{}, fmt.Errorf("volume %s: no chapters could be downloaded", Display(opts.Volume))
 	}
@@ -319,4 +288,60 @@ func BuildVolume(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Bytes: data, Warnings: warnings}, nil
+}
+
+// collectChapters fetches the text of every chapter of a volume, skipping the ones that failed and
+// saying so in the warnings.
+func collectChapters(ctx context.Context, opts Options) ([]epub.Chapter, []epub.Image, []string, error) {
+	progress := opts.Progress
+	if progress == nil {
+		progress = func(string, ...any) {}
+	}
+
+	chapters := make([]epub.Chapter, 0, len(opts.Volume.Chapters))
+	images := make([]epub.Image, 0, 16)
+	seenImages := make(map[string]struct{})
+	var warnings []string
+
+	for i, chapter := range opts.Volume.Chapters {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+		progress("[%d/%d] %s", i+1, len(opts.Volume.Chapters), chapter.DisplayTitle)
+		if opts.OnChapter != nil {
+			opts.OnChapter(i+1, len(opts.Volume.Chapters))
+		}
+
+		content, err := opts.Source.Chapter(ctx, opts.Title.Slug, chapter)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %v", chapter.DisplayTitle, err))
+			continue
+		}
+		if strings.TrimSpace(content.HTML) == "" {
+			warnings = append(warnings, fmt.Sprintf("%s: пустая глава", chapter.DisplayTitle))
+			continue
+		}
+
+		chapters = append(chapters, epub.Chapter{Title: content.Title, HTML: content.HTML})
+
+		weighed := len(content.HTML)
+		for _, image := range content.Images {
+			weighed += len(image.Bytes)
+		}
+		if opts.OnBytes != nil {
+			opts.OnBytes(weighed)
+		}
+
+		if !opts.IncludeImages {
+			continue
+		}
+		for _, image := range content.Images {
+			if _, ok := seenImages[image.FileName]; ok {
+				continue
+			}
+			seenImages[image.FileName] = struct{}{}
+			images = append(images, epub.Image{FileName: image.FileName, MediaType: image.MediaType, Bytes: image.Bytes})
+		}
+	}
+	return chapters, images, warnings, nil
 }
