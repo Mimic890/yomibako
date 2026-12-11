@@ -35,12 +35,15 @@ const usage = `yomibako - скачивание тайтлов в EPUB и CBZ
 
   yomibako add <ссылка>            карточка в state.json, без скачивания
   yomibako get <ссылка|имя> [--volumes 1-5 | --all] [--layout L] [--format F]
-                            [--force] [--no-images] [--yes]
-                                   скачать тома (спросит раскладку и формат)
+                            [--new] [--append | --rebuild] [--force] [--no-images] [--yes]
+                                   скачать тома (спросит раскладку и формат);
+                                   --new - только главы, которых нет в файлах
   yomibako volumes <ссылка|имя>    тома тайтла и что уже скачано
   yomibako list [--json]           что отслеживается и сколько скачано
   yomibako new [--json] [--source ИМЯ]
                                    проверить, вышли ли новые главы
+  yomibako status <ссылка|имя> [completed|ongoing|auto]
+                                   закончен тайтл или ещё выходит
   yomibako sync [--fix] [--json]   сверить сайт, state.json и файлы на диске
   yomibako upgrade [--check] [--ref main]
                                    пересобрать и поставить свежий бинарник
@@ -106,6 +109,8 @@ func run(args []string) error {
 		return runList(rest)
 	case "new", "check":
 		return runNew(rest)
+	case "status", "state":
+		return runStatus(rest)
 	case "sync":
 		return runSync(rest)
 	case "upgrade", "update", "self-update":
@@ -158,7 +163,10 @@ func commandContext() (context.Context, context.CancelFunc) {
 // reorderArgs moves flags in front of positional arguments. The standard flag package stops at
 // the first non-flag token, so `add "<ссылка>" --all` would otherwise treat "--all" as a value.
 func reorderArgs(args []string) []string {
-	boolean := map[string]bool{"--no-images": true, "--all": true, "--force": true, "--json": true, "-h": true, "--help": true}
+	boolean := map[string]bool{
+		"--no-images": true, "--all": true, "--force": true, "--json": true, "-h": true, "--help": true,
+		"--new": true, "--append": true, "--rebuild": true, "--check": true, "--fix": true, "--yes": true,
+	}
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, len(args))
 
@@ -286,6 +294,9 @@ func runGet(args []string) error {
 	all := fs.Bool("all", false, "все тома")
 	layout := fs.String("layout", "", "volumes, volume-folder, chapters, volume-chapters, single")
 	fileFormat := fs.String("format", "", "epub или cbz")
+	onlyNew := fs.Bool("new", false, "только главы, которых ещё нет в файлах")
+	appendMode := fs.Bool("append", false, "дописать новые главы в существующий файл")
+	rebuildMode := fs.Bool("rebuild", false, "пересобрать файл с новыми главами целиком")
 	force := fs.Bool("force", false, "пересобрать уже скачанное")
 	noImages := fs.Bool("no-images", false, "не встраивать иллюстрации")
 	yes := fs.Bool("yes", false, "не спрашивать, взять раскладку и формат по умолчанию")
@@ -350,9 +361,35 @@ func runGet(args []string) error {
 	if chosenLayout == "" || chosenFormat == "" {
 		return errors.New("нужно указать --layout и --format (в неинтерактивном режиме спрашивать некого)")
 	}
+	update := app.UpdateAppend
+	switch {
+	case *appendMode:
+		update = app.UpdateAppend
+	case *rebuildMode:
+		update = app.UpdateRebuild
+	case tracked.Update != "":
+		update = tracked.Update
+	}
 
 	ctx, cancel := commandContext()
 	defer cancel()
+
+	if interactive() && !*yes && !*appendMode && !*rebuildMode {
+		// The mode only matters when a file already exists and lacks chapters, so the volumes are
+		// planned first; asking about append and rebuild on a fresh download would be noise.
+		if _, _, volumes, err := a.PlanFor(ctx, input); err == nil {
+			planTitle := *tracked
+			planTitle.Layout = chosenLayout
+			if a.NeedsUpdate(&planTitle, volumes, chosenLayout) {
+				options := []string{app.UpdateAppend, app.UpdateRebuild}
+				titles := []string{"дописать новые главы в существующий файл", "пересобрать файл с новыми главами целиком"}
+				update, err = ask("файл уже есть, что делать с новыми главами?", options, titles)
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
 
 	fmt.Fprintf(os.Stderr, "%s · %s · %s\n", tracked.Name, build.LayoutTitle(chosenLayout), build.FormatTitle(chosenFormat))
 	started := time.Now()
@@ -360,8 +397,10 @@ func runGet(args []string) error {
 		Link:     input,
 		Volumes:  splitLabels(*volumes),
 		All:      *all || strings.TrimSpace(*volumes) == "",
+		New:      *onlyNew,
 		Layout:   chosenLayout,
 		Format:   chosenFormat,
+		Update:   update,
 		Force:    *force,
 		NoImages: *noImages,
 		Progress: func(format string, formatArgs ...any) {
@@ -584,7 +623,15 @@ func runNew(args []string) error {
 	}
 
 	reports := make([]check.Report, 0, len(selected))
+	skipped := 0
 	for i, title := range selected {
+		if reason := check.SkipReason(title); reason != "" {
+			// A finished title is not asked about at all: the site would answer with the same
+			// chapters forever.
+			reports = append(reports, check.Report{Title: title, Skipped: reason})
+			skipped++
+			continue
+		}
 		if !*asJSON {
 			fmt.Fprintf(os.Stderr, "\r  проверяю %d/%d: %s", i+1, len(selected), cut(title.Name, 60))
 		}
@@ -619,7 +666,78 @@ func runNew(args []string) error {
 		}
 		fmt.Printf("· %s - %s\n", report.Title.Name, report.Summary())
 	}
-	fmt.Printf("\nпроверено: %d, с новым: %d\n", len(reports), news)
+	fmt.Printf("\nпроверено: %d, с новым: %d", len(reports)-skipped, news)
+	if skipped > 0 {
+		fmt.Printf(", завершённых пропущено: %d (yomibako status <тайтл> ongoing вернёт в проверку)", skipped)
+	}
+	fmt.Println()
+	return nil
+}
+
+// ── status ───────────────────────────────────────────────────────────────────────────────────
+
+// runStatus shows or changes whether a title is finished. A finished title is not asked about when
+// the utility looks for new chapters, so the site is not polled for a book that ended years ago.
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	var o options
+	o.register(fs)
+	if err := fs.Parse(reorderArgs(args)); err != nil {
+		return err
+	}
+
+	a, err := o.open()
+	if err != nil {
+		return err
+	}
+	input := fs.Arg(0)
+	if input == "" {
+		if len(a.State.Titles) == 0 {
+			fmt.Println("пока ничего не отслеживается: yomibako add <ссылка>")
+			return nil
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "ТАЙТЛ\tСТАТУС")
+		for _, title := range a.State.Titles {
+			fmt.Fprintf(w, "%s\t%s\n", title.Name, check.StatusText(title))
+		}
+		return w.Flush()
+	}
+	if number, err := strconv.Atoi(input); err == nil && number >= 1 && number <= len(a.State.Titles) {
+		input = a.State.Titles[number-1].Name
+	}
+	tracked, _, err := a.Tracked(input)
+	if err != nil {
+		return err
+	}
+
+	value := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
+	if value == "" {
+		fmt.Printf("%s: %s\n", tracked.Name, check.StatusText(*tracked))
+		fmt.Println("задать: yomibako status <тайтл> completed | ongoing | auto")
+		return nil
+	}
+
+	var ended *bool
+	switch value {
+	case "completed", "complete", "finished", "done", "завершён", "завершен", "закончен":
+		yes := true
+		ended = &yes
+	case "ongoing", "active", "выходит", "продолжается":
+		no := false
+		ended = &no
+	case "auto", "site", "сайт":
+		ended = nil
+	default:
+		return fmt.Errorf("не понял %q: completed, ongoing или auto", value)
+	}
+	if !a.SetEnded(tracked.Source, tracked.Slug, ended) {
+		return fmt.Errorf("не нашёл %q в state.json", input)
+	}
+	if err := a.Save(); err != nil {
+		return err
+	}
+	fmt.Printf("%s: %s\n", tracked.Name, check.StatusText(*a.State.Find(tracked.Source, tracked.Slug)))
 	return nil
 }
 
@@ -1014,12 +1132,13 @@ func cut(value string, limit int) string {
 // newJSON is the machine-readable form of a report: the source object itself cannot be marshalled,
 // and labels are what a script needs.
 type newJSON struct {
-	Title  string   `json:"title"`
-	Source string   `json:"source"`
-	Slug   string   `json:"slug"`
-	New    []string `json:"new_volumes"`
-	Grown  []grown  `json:"grown_volumes"`
-	Error  string   `json:"error,omitempty"`
+	Title   string   `json:"title"`
+	Source  string   `json:"source"`
+	Slug    string   `json:"slug"`
+	New     []string `json:"new_volumes"`
+	Grown   []grown  `json:"grown_volumes"`
+	Skipped string   `json:"skipped,omitempty"`
+	Error   string   `json:"error,omitempty"`
 }
 
 type grown struct {
@@ -1041,6 +1160,7 @@ func newsJSON(reports []check.Report) []newJSON {
 		if report.Err != nil {
 			item.Error = report.Err.Error()
 		}
+		item.Skipped = report.Skipped
 		for _, volume := range report.New {
 			item.New = append(item.New, volume.Label)
 		}

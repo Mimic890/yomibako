@@ -197,6 +197,24 @@ func SkipReason(title state.Title) string {
 	return ""
 }
 
+// StatusText is what the screens show for a title: the verdict and who made it, because a finished
+// title silently skipped would look like a bug.
+func StatusText(title state.Title) string {
+	if title.Ended != nil {
+		if *title.Ended {
+			return "завершён, задано вручную"
+		}
+		return "выходит, задано вручную"
+	}
+	if strings.TrimSpace(title.Status) == "" {
+		return "неизвестно"
+	}
+	if Finished(title.Status) {
+		return "завершён (" + title.Status + ")"
+	}
+	return "выходит (" + title.Status + ")"
+}
+
 // Ended reports whether a title is finished, taking the user's own verdict over the site's.
 func Ended(title state.Title) bool {
 	return SkipReason(title) != ""

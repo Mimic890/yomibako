@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Mimic890/yomibako/internal/app"
 	"github.com/Mimic890/yomibako/internal/build"
+	"github.com/Mimic890/yomibako/internal/check"
 	"github.com/Mimic890/yomibako/internal/pipeline"
 	"github.com/Mimic890/yomibako/internal/source"
 	"github.com/Mimic890/yomibako/internal/state"
@@ -66,11 +68,18 @@ func TestScreensFitTheTerminal(t *testing.T) {
 	model.startedAt = time.Now().Add(-time.Minute)
 	model.logLines = []string{"12:00:00 старт: 3 файлов, 12 глав", "12:00:01 [INFO] Том 2: сборка, глав 4"}
 	model.pickTitles = model.app.State.Titles
+	model.updates = []string{app.UpdateAppend, app.UpdateRebuild}
+	model.reports = []check.Report{
+		{Title: state.Title{Name: "С новым"}, New: volumesFixture()[0:1]},
+		{Title: state.Title{Name: "Без нового"}},
+		{Title: state.Title{Name: "Закончен"}, Skipped: "завершён"},
+		{Title: state.Title{Name: "С ошибкой"}, Err: errors.New("сайт недоступен")},
+	}
 
 	screens := []screen{
 		screenMenu, screenVolumes, screenProgress, screenDone, screenTitles,
 		screenCheck, screenCookies, screenInfo, screenAdded, screenLayout,
-		screenFormat, screenSync, screenPick, screenURL,
+		screenFormat, screenSync, screenPick, screenURL, screenUpdate,
 	}
 	for _, size := range [][2]int{{40, 12}, {80, 24}, {100, 32}, {160, 48}} {
 		model.width, model.height = size[0], size[1]
@@ -244,4 +253,112 @@ func keyOf(name string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEsc}
 	}
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
+}
+
+// The news screen exists to pick something to download: a title without news, a finished title and
+// an error are not rows of that list.
+func TestNewsScreenListsOnlyTitlesWithNews(t *testing.T) {
+	model := testModel(t)
+	model.width, model.height = 100, 32
+	model.screen = screenCheck
+	model.reports = []check.Report{
+		{Title: state.Title{Name: "С новым"}, New: []build.Volume{{Label: "5"}}},
+		{Title: state.Title{Name: "Без нового"}},
+		{Title: state.Title{Name: "Закончен"}, Skipped: "завершён"},
+	}
+	frame := ansi.Strip(model.View())
+	if !strings.Contains(frame, "С новым") {
+		t.Fatalf("a title with news is not listed:\n%s", frame)
+	}
+	for _, hidden := range []string{"Без нового", "Закончен"} {
+		if strings.Contains(frame, hidden) {
+			t.Fatalf("%q is listed without news:\n%s", hidden, frame)
+		}
+	}
+	if !strings.Contains(frame, "завершённых пропущено: 1") {
+		t.Fatalf("the frame does not say that a finished title was skipped:\n%s", frame)
+	}
+}
+
+// Enter on a title takes it to the download with its new volumes already checked.
+func TestNewsEnterPreselectsTheNewVolumes(t *testing.T) {
+	model := testModel(t)
+	model.screen = screenCheck
+	model.reports = []check.Report{
+		{Title: state.Title{Name: "Без нового"}},
+		{Title: state.Title{Source: model.src.Name(), Name: "С новым"}, New: []build.Volume{{Label: "2"}}},
+	}
+	model.handleKey(keyOf("down"))
+	model.handleKey(keyOf("enter"))
+	if model.flow != "news" || model.link != "С новым" {
+		t.Fatalf("flow = %q, link = %q", model.flow, model.link)
+	}
+	if len(model.preselect) != 1 || model.preselect[0] != "2" {
+		t.Fatalf("preselect = %v, want volume 2", model.preselect)
+	}
+}
+
+// After a download that started from the news list, esc goes back to that list, not to the menu.
+func TestDoneReturnsToTheNewsList(t *testing.T) {
+	model := testModel(t)
+	model.flow = "news"
+	model.screen = screenDone
+	model.handleKey(keyOf("esc"))
+	if model.screen != screenCheck {
+		t.Fatalf("screen = %d, want the news list", model.screen)
+	}
+
+	model.flow = ""
+	model.screen = screenDone
+	model.handleKey(keyOf("esc"))
+	if model.screen != screenMenu {
+		t.Fatalf("a plain download must return to the menu, got screen %d", model.screen)
+	}
+}
+
+// The update question goes back to the format, not forward into a download.
+func TestUpdateScreenEscGoesBackToFormat(t *testing.T) {
+	model := testModel(t)
+	model.width, model.height = 100, 32
+	model.screen = screenUpdate
+	model.updates = []string{app.UpdateAppend, app.UpdateRebuild}
+	frame := ansi.Strip(model.View())
+	for _, want := range []string{"дописать в существующий файл", "пересобрать файл целиком"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("no %q in the question:\n%s", want, frame)
+		}
+	}
+	model.handleKey(keyOf("esc"))
+	if model.screen != screenFormat {
+		t.Fatalf("esc left the question to screen %d, want the format", model.screen)
+	}
+}
+
+// s in the titles screen cycles the title's own verdict, and the site is not asked about a title
+// the user marked as finished.
+func TestTitlesKeyMarksATitleFinished(t *testing.T) {
+	model := testModel(t)
+	model.app.State.Upsert(state.Title{Source: model.src.Name(), Slug: "1--x", Name: "Тест", Status: "Продолжается"})
+	model.screen = screenTitles
+
+	model.handleKey(keyOf("s"))
+	title := model.app.State.Find(model.src.Name(), "1--x")
+	if title.Ended == nil || !*title.Ended {
+		t.Fatalf("the first press did not mark the title finished: %+v", title.Ended)
+	}
+	if reason := check.SkipReason(*title); reason == "" {
+		t.Fatal("a finished title is still checked")
+	}
+
+	model.handleKey(keyOf("s"))
+	title = model.app.State.Find(model.src.Name(), "1--x")
+	if title.Ended == nil || *title.Ended {
+		t.Fatalf("the second press did not say the title is ongoing: %+v", title.Ended)
+	}
+
+	model.handleKey(keyOf("s"))
+	title = model.app.State.Find(model.src.Name(), "1--x")
+	if title.Ended != nil {
+		t.Fatalf("the third press did not hand the decision back to the site: %+v", title.Ended)
+	}
 }

@@ -126,6 +126,7 @@ const (
 	screenFormat
 	screenSync
 	screenPick
+	screenUpdate
 )
 
 type menuItem struct {
@@ -191,6 +192,7 @@ type retry struct {
 	chapters int
 	layout   string
 	format   string
+	update   string
 }
 type checkMsg struct{ reports []check.Report }
 type syncMsg struct{ reports []app.SyncTitle }
@@ -237,6 +239,17 @@ type Model struct {
 	formatPick int
 	layout     string
 	format     string
+
+	// update is what to do with a file that already exists: append or rebuild. updates and
+	// updatePick drive the question, preselect is what the news list wants checked.
+	update     string
+	updates    []string
+	updatePick int
+	preselect  []string
+
+	// newsCursor and titleCursor walk the lists of the check screen and of the titles screen.
+	newsCursor  int
+	titleCursor int
 
 	// progress
 	startedAt    time.Time
@@ -315,10 +328,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.status = ""
 		if msg.err != nil {
 			m.err = msg.err
+			m.preselect = nil
 			return m, nil
 		}
 		m.src, m.title, m.volumes = msg.src, msg.title, msg.volumes
 		m.chosen = map[string]bool{}
+		for _, label := range m.preselect {
+			for _, volume := range m.volumes {
+				if volume.Label == label {
+					m.chosen[label] = true
+					break
+				}
+			}
+		}
+		m.preselect = nil
 		m.pick = 0
 		m.screen = screenVolumes
 		return m, nil
@@ -373,6 +396,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case checkMsg:
 		m.busy = false
 		m.reports = msg.reports
+		m.newsCursor = 0
 		m.screen = screenCheck
 		return m, nil
 	case syncMsg:
@@ -439,6 +463,12 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keySync(key)
 	case screenPick:
 		return m.keyPick(key)
+	case screenCheck:
+		return m.keyCheck(key)
+	case screenTitles:
+		return m.keyTitles(key)
+	case screenUpdate:
+		return m.keyUpdate(key)
 	case screenProgress:
 		if key.String() == "esc" && m.cancel != nil {
 			m.cancel()
@@ -446,7 +476,21 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.sink.addf("остановка после текущей главы")
 		}
 		return m, nil
-	case screenDone, screenTitles, screenCheck, screenInfo, screenAdded:
+	case screenDone:
+		if key.String() == "esc" || key.String() == "q" || key.String() == "enter" {
+			m.err = nil
+			m.status = ""
+			if m.flow == "news" {
+				// The download started from the news list: go back to it, with the title it just
+				// grew refreshed, instead of dropping the user into the menu.
+				m.refreshReport()
+				m.screen = screenCheck
+				return m, nil
+			}
+			m.screen = screenMenu
+		}
+		return m, nil
+	case screenInfo, screenAdded:
 		if key.String() == "esc" || key.String() == "q" || key.String() == "enter" {
 			m.err = nil
 			m.screen = screenMenu
@@ -503,6 +547,8 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 		return m, nil
 	case 3:
 		m.busy = true
+		m.flow = ""
+		m.newsCursor = 0
 		m.screen = screenCheck
 		return m, m.startCheck()
 	case 4:
@@ -566,6 +612,12 @@ func (m *Model) keyVolumes(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.volumes)
 	switch key.String() {
 	case "esc":
+		if m.flow == "news" {
+			// The walk started from the news list: back to it, not to the main menu.
+			m.screen = screenCheck
+			m.status = ""
+			return m, nil
+		}
 		m.screen = screenMenu
 		return m, nil
 	case "up", "k":
@@ -665,17 +717,31 @@ func (m *Model) keyFormat(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.status = "всё выбранное уже скачано: отметь другие тома"
 			return m, nil
 		}
+		if m.needsUpdate(selected) {
+			// A file already exists and lacks chapters: append or rebuild is a real choice, and a
+			// rebuild costs a full download, so it is never guessed.
+			m.updates = []string{app.UpdateAppend, app.UpdateRebuild}
+			m.updatePick = 0
+			if m.update == app.UpdateRebuild {
+				m.updatePick = 1
+			}
+			m.screen = screenUpdate
+			return m, nil
+		}
+		if m.update == "" {
+			m.update = app.UpdateAppend
+		}
 		// The same request is kept so fresh cookies restart exactly it, not a fresh walk through
 		// the menu.
-		m.resume = &retry{link: m.link, labels: selected, chapters: chapters, layout: m.layout, format: m.format}
-		return m, m.startSelected(selected, chapters, m.layout, m.format)
+		m.resume = &retry{link: m.link, labels: selected, chapters: chapters, layout: m.layout, format: m.format, update: m.update}
+		return m, m.startSelected(selected, chapters, m.layout, m.format, m.update)
 	}
 	return m, nil
 }
 
 // startSelected begins the download of the given volumes: the counters, the progress screen and the
 // job itself. It also runs again after the cookies of a refused request are replaced.
-func (m *Model) startSelected(selected []string, chapters int, layout, format string) tea.Cmd {
+func (m *Model) startSelected(selected []string, chapters int, layout, format, update string) tea.Cmd {
 	m.busy = true
 	m.results = nil
 	m.status = ""
@@ -697,11 +763,12 @@ func (m *Model) startSelected(selected []string, chapters int, layout, format st
 	if layout == build.LayoutChapters || layout == build.LayoutVolumeChapters {
 		m.totalUnits = chapters
 	}
-	return tea.Batch(m.startDownload(selected, layout, format), m.logTick())
+	return tea.Batch(m.startDownload(selected, layout, format, update), m.logTick())
 }
 
-// pending is what the download will actually build: the picked volumes minus the ones the state
-// already has. Counting the whole selection made the screen promise more files than it got.
+// pending is what the download will actually fetch: a volume whose file is already complete is
+// left out, while a volume that only grew stays in with the chapters it is missing. Counting the
+// whole selection made the screen promise more files than it got.
 func (m *Model) pending() ([]string, int) {
 	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
 	labels := make([]string, 0, len(m.chosen))
@@ -711,6 +778,14 @@ func (m *Model) pending() ([]string, int) {
 			continue
 		}
 		if recorded != nil && m.app.Built(recorded, volume.Label) {
+			plan := *recorded
+			plan.Layout = m.layout
+			missing := check.Missing(plan, volume)
+			if len(missing) == 0 {
+				continue
+			}
+			labels = append(labels, volume.Label)
+			chapters += len(missing)
 			continue
 		}
 		labels = append(labels, volume.Label)
@@ -742,6 +817,165 @@ func (m *Model) keyPick(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.loadVolumes(m.link)
 	}
 	return m, nil
+}
+
+// newsReports lists the reports that have something new, in the order the sites answered. A title
+// without news is not shown: the screen exists to pick what to download, not to read a status list.
+func (m *Model) newsReports() []int {
+	out := make([]int, 0, len(m.reports))
+	for i, report := range m.reports {
+		if report.HasNews() {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// needsUpdate reports whether the picked volumes include a file that already exists and lacks
+// chapters, which is the only case where the append-or-rebuild question means anything.
+func (m *Model) needsUpdate(labels []string) bool {
+	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
+	if recorded == nil {
+		return false
+	}
+	wanted := make(map[string]bool, len(labels))
+	for _, label := range labels {
+		wanted[label] = true
+	}
+	volumes := make([]build.Volume, 0, len(labels))
+	for _, volume := range m.volumes {
+		if wanted[volume.Label] {
+			volumes = append(volumes, volume)
+		}
+	}
+	plan := *recorded
+	plan.Layout = m.layout
+	return m.app.NeedsUpdate(&plan, volumes, m.layout)
+}
+
+// refreshReport recomputes one title's news from the volumes that were just downloaded, so the
+// list can be shown again without a second round of requests.
+func (m *Model) refreshReport() {
+	if m.src == nil || len(m.volumes) == 0 {
+		return
+	}
+	recorded := m.app.State.Find(m.src.Name(), m.title.Slug)
+	if recorded == nil {
+		return
+	}
+	fresh := check.FromVolumes(m.src, *recorded, m.volumes)
+	for i := range m.reports {
+		if m.reports[i].Title.Source == recorded.Source && m.reports[i].Title.Slug == recorded.Slug {
+			m.reports[i] = fresh
+		}
+	}
+}
+
+// keyCheck walks the titles that have new chapters: enter takes one to the download, r asks the
+// sites again, esc leaves to the menu.
+func (m *Model) keyCheck(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.busy {
+		return m, nil
+	}
+	news := m.newsReports()
+	switch key.String() {
+	case "esc", "q":
+		m.flow = ""
+		m.status = ""
+		m.screen = screenMenu
+	case "up", "k":
+		if m.newsCursor > 0 {
+			m.newsCursor--
+		}
+	case "down", "j":
+		if m.newsCursor < len(news)-1 {
+			m.newsCursor++
+		}
+	case "r":
+		m.busy = true
+		return m, m.startCheck()
+	case "enter":
+		if len(news) == 0 {
+			return m, nil
+		}
+		report := m.reports[news[m.newsCursor]]
+		m.flow = "news"
+		m.link = report.Title.Name
+		m.preselect = report.NewsLabels()
+		m.busy = true
+		m.status = "читаю тома с сайта..."
+		return m, m.loadVolumes(m.link)
+	}
+	return m, nil
+}
+
+// keyUpdate answers the only question a grown file asks: write the missing chapters into it, or
+// build it again from scratch.
+func (m *Model) keyUpdate(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.screen = screenFormat
+	case "up", "k":
+		if m.updatePick > 0 {
+			m.updatePick--
+		}
+	case "down", "j":
+		if m.updatePick < len(m.updates)-1 {
+			m.updatePick++
+		}
+	case "enter":
+		m.update = m.updates[m.updatePick]
+		selected, chapters := m.pending()
+		if len(selected) == 0 {
+			m.screen = screenVolumes
+			m.status = "всё выбранное уже скачано: отметь другие тома"
+			return m, nil
+		}
+		m.resume = &retry{link: m.link, labels: selected, chapters: chapters, layout: m.layout, format: m.format, update: m.update}
+		return m, m.startSelected(selected, chapters, m.layout, m.format, m.update)
+	}
+	return m, nil
+}
+
+// keyTitles walks the tracked titles and lets s change whether a title is finished. A finished
+// title is skipped by the news check, so the key is also the way to bring one back.
+func (m *Model) keyTitles(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc", "q", "enter":
+		m.screen = screenMenu
+		m.status = ""
+	case "up", "k":
+		if m.titleCursor > 0 {
+			m.titleCursor--
+		}
+	case "down", "j":
+		if m.titleCursor < len(m.app.State.Titles)-1 {
+			m.titleCursor++
+		}
+	case "s":
+		if m.titleCursor >= 0 && m.titleCursor < len(m.app.State.Titles) {
+			m.cycleStatus(m.app.State.Titles[m.titleCursor])
+		}
+	}
+	return m, nil
+}
+
+// cycleStatus goes auto → finished → ongoing → auto for one title.
+func (m *Model) cycleStatus(title state.Title) {
+	switch {
+	case title.Ended == nil:
+		yes := true
+		m.app.SetEnded(title.Source, title.Slug, &yes)
+		m.status = title.Name + ": завершён, в проверке новых глав не участвует"
+	case *title.Ended:
+		no := false
+		m.app.SetEnded(title.Source, title.Slug, &no)
+		m.status = title.Name + ": выходит, проверяется"
+	default:
+		m.app.SetEnded(title.Source, title.Slug, nil)
+		m.status = title.Name + ": статус со сайта"
+	}
+	_ = m.app.Save()
 }
 
 // keySync handles the sync screen: f fixes what it found, esc goes back.
@@ -843,7 +1077,7 @@ func (m *Model) cookieSource() string {
 // or the same volume list.
 func (m *Model) retryAfterCookie() tea.Cmd {
 	if m.resume != nil {
-		return m.startSelected(m.resume.labels, m.resume.chapters, m.resume.layout, m.resume.format)
+		return m.startSelected(m.resume.labels, m.resume.chapters, m.resume.layout, m.resume.format, m.resume.update)
 	}
 	if m.link == "" {
 		return nil
@@ -896,7 +1130,7 @@ func (m *Model) addTitle(link string) tea.Cmd {
 }
 
 // startDownload builds the selected volumes with the layout and the format the user picked.
-func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
+func (m *Model) startDownload(labels []string, layout, format, update string) tea.Cmd {
 	a := m.app
 	link := m.link
 
@@ -910,6 +1144,7 @@ func (m *Model) startDownload(labels []string, layout, format string) tea.Cmd {
 		Volumes: labels,
 		Layout:  layout,
 		Format:  format,
+		Update:  update,
 		Progress: func(format_ string, args ...any) {
 			line := fmt.Sprintf(format_, args...)
 			select {
@@ -1245,6 +1480,7 @@ func (m *Model) screenTitle() string {
 		screenFormat:      "формат",
 		screenSync:        "синхронизация",
 		screenPick:        "выбор тайтла",
+		screenUpdate:      "обновление файла",
 	}
 	return names[m.screen]
 }
@@ -1257,9 +1493,10 @@ func (m *Model) footer() string {
 		screenLayout:      "enter дальше · esc к томам",
 		screenFormat:      "enter скачать · esc к раскладке",
 		screenProgress:    "esc остановить · ctrl+c выйти",
-		screenDone:        "enter в меню",
-		screenTitles:      "esc в меню · yomibako list показывает пути",
-		screenCheck:       "esc в меню",
+		screenDone:        "enter к новым главам · esc в меню",
+		screenTitles:      "s статус · esc в меню",
+		screenCheck:       "enter скачать · r проверить снова · esc в меню",
+		screenUpdate:      "enter дальше · esc к формату",
 		screenSync:        "f починить · esc в меню",
 		screenCookies:     "enter вставить строку Cookie · d удалить · esc в меню",
 		screenCookieInput: "enter сохранить · esc отмена",
@@ -1313,6 +1550,8 @@ func (m *Model) body(width, height int) string {
 		return m.viewSync(width, height)
 	case screenPick:
 		return m.viewPick(width, height)
+	case screenUpdate:
+		return m.viewUpdate(width, height)
 	}
 	return ""
 }
@@ -1535,25 +1774,35 @@ func (m *Model) viewTitles(width, height int) string {
 		return panel("мои тайтлы", strings.Join(head, "\n"), width, height)
 	}
 
-	nameWidth := width - 34
+	const statusWidth = 26
+	nameWidth := width - 34 - statusWidth
 	if nameWidth < 16 {
 		nameWidth = 16
 	}
-	rows := []string{styleMuted.Render(pad("ТАЙТЛ", nameWidth) + pad("ИСТОЧНИК", 12) + pad("ФАЙЛОВ", 8) + "ГЛАВ")}
+	rows := []string{styleMuted.Render(pad("ТАЙТЛ", nameWidth) + pad("ИСТОЧНИК", 12) + pad("ФАЙЛОВ", 8) + pad("ГЛАВ", 6) + "СТАТУС")}
 	capacity := listCount(height, len(head)+1)
-	for i, title := range m.app.State.Titles {
-		if i >= capacity {
-			rows = append(rows, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(m.app.State.Titles)-capacity)))
-			break
-		}
+	start := 0
+	if m.titleCursor >= capacity {
+		start = m.titleCursor - capacity + 1
+	}
+	for i := start; i < len(m.app.State.Titles) && i < start+capacity; i++ {
+		title := m.app.State.Titles[i]
 		chapters := 0
 		for _, volume := range title.Volumes {
 			chapters += volume.Chapters
 		}
-		rows = append(rows, pad(fit(title.Name, nameWidth-2), nameWidth)+
-			pad(m.app.Registry.Label(title.Source), 12)+
-			pad(fmt.Sprintf("%d", len(title.Volumes)), 8)+
-			fmt.Sprintf("%d", chapters))
+		line := pad(fit(title.Name, nameWidth-2), nameWidth) +
+			pad(m.app.Registry.Label(title.Source), 12) +
+			pad(fmt.Sprintf("%d", len(title.Volumes)), 8) +
+			pad(fmt.Sprintf("%d", chapters), 6) +
+			fit(check.StatusText(title), statusWidth)
+		if i == m.titleCursor {
+			line = stylePick.Render(" " + fit(line, width-6) + " ")
+		}
+		rows = append(rows, line)
+	}
+	if len(m.app.State.Titles) > capacity {
+		rows = append(rows, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(m.app.State.Titles)-capacity)))
 	}
 	return panel("мои тайтлы", strings.Join(append(head, rows...), "\n"), width, height)
 }
@@ -1565,19 +1814,79 @@ func (m *Model) viewCheck(width, height int) string {
 	if len(m.reports) == 0 {
 		return panel("новые главы", styleMuted.Render("проверять нечего: сначала что-нибудь скачай"), width, 3)
 	}
-	lines := []string{}
-	news := 0
+	news := m.newsReports()
+	errors, skipped := 0, 0
 	for _, report := range m.reports {
-		name := fit(report.Title.Name, width-8)
-		if report.HasNews() {
-			news++
-			lines = append(lines, styleOK.Render("● ")+name, "  "+styleMuted.Render(report.Summary()))
+		if report.Err != nil {
+			errors++
+		}
+		if report.Skipped != "" {
+			skipped++
+		}
+	}
+	if len(news) == 0 {
+		line := "новых глав нет"
+		if skipped > 0 {
+			line += fmt.Sprintf(" · завершённых пропущено: %d", skipped)
+		}
+		if errors > 0 {
+			line += fmt.Sprintf(" · ошибок: %d", errors)
+		}
+		return panel("новые главы", styleMuted.Render(line), width, 3)
+	}
+
+	// Each title takes two lines, so the room for titles is half of what a plain list would get.
+	capacity := listCount(height, 4) / 2
+	if capacity < 1 {
+		capacity = 1
+	}
+	start := 0
+	if m.newsCursor >= capacity {
+		start = m.newsCursor - capacity + 1
+	}
+	lines := []string{}
+	for i := start; i < len(news) && i < start+capacity; i++ {
+		report := m.reports[news[i]]
+		if i == m.newsCursor {
+			lines = append(lines,
+				styleAccent.Render("▸")+stylePick.Render(" "+fit(report.Title.Name, width-8)+" "),
+				"  "+styleMuted.Render(fit(report.Summary(), width-8)))
 			continue
 		}
-		lines = append(lines, styleMuted.Render("· "+name+" - "+report.Summary()))
+		lines = append(lines, styleOK.Render("● ")+fit(report.Title.Name, width-8),
+			"  "+styleMuted.Render(fit(report.Summary(), width-8)))
 	}
-	lines = append(lines, "", styleMuted.Render(fmt.Sprintf("проверено: %d, с новым: %d", len(m.reports), news)))
+	footer := fmt.Sprintf("с новым: %d из %d", len(news), len(m.reports)-skipped)
+	if skipped > 0 {
+		footer += fmt.Sprintf(" · завершённых пропущено: %d", skipped)
+	}
+	if errors > 0 {
+		footer += fmt.Sprintf(" · ошибок: %d", errors)
+	}
+	lines = append(lines, "", styleMuted.Render(fit(footer, width-6)))
 	return panel("новые главы", strings.Join(lines, "\n"), width, height)
+}
+
+// viewUpdate is the append-or-rebuild question: two ways to get the new chapters into a file that
+// already exists.
+func (m *Model) viewUpdate(width, height int) string {
+	lines := []string{
+		styleAccent.Render(fit(m.title.Title, width-30)) +
+			styleMuted.Render(" · "+build.LayoutTitle(m.layout)+" · "+build.FormatTitle(m.format)),
+		"", "файл уже есть, что делать с новыми главами?", "",
+	}
+	for i, mode := range m.updates {
+		label, hint := "дописать в существующий файл", "качаются только недостающие главы"
+		if mode == app.UpdateRebuild {
+			label, hint = "пересобрать файл целиком", "все главы тома скачаются заново"
+		}
+		line := "  " + label + "  " + styleMuted.Render(hint)
+		if i == m.updatePick {
+			line = styleAccent.Render("▸") + stylePick.Render(" "+label+" ") + "  " + styleMuted.Render(hint)
+		}
+		lines = append(lines, line)
+	}
+	return panel("обновление файла", strings.Join(lines, "\n"), width, height)
 }
 
 func (m *Model) viewAdded(width, height int) string {

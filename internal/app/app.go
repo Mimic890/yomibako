@@ -511,6 +511,26 @@ func (a *App) plan(tracked *state.Title, title source.Title, selected []build.Vo
 	return units
 }
 
+// NeedsUpdate reports whether the choice between appending and rebuilding is a real one: it is
+// only asked when a file already exists and does not hold all the chapters the site has.
+func (a *App) NeedsUpdate(title *state.Title, volumes []build.Volume, layout string) bool {
+	switch layout {
+	case build.LayoutVolumes, build.LayoutVolumeFolder, build.LayoutSingle:
+	default:
+		return false
+	}
+	for _, volume := range volumes {
+		path, recorded := a.pathOf(title, volume.Label)
+		if !recorded || !fileExists(path) {
+			continue
+		}
+		if len(check.Missing(*title, volume)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // pathOf is where the state says a label lives, whether or not the file is there.
 func (a *App) pathOf(title *state.Title, label string) (string, bool) {
 	volume, recorded := title.Volume(label)
