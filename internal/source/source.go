@@ -131,6 +131,12 @@ type NovelSource interface {
 	VolumeCovers(ctx context.Context, slug string) (map[string]string, error)
 }
 
+// VolumeTitler is a source that names its volumes ("Том 1. Детство"), for the part page of a book.
+// The map is keyed by volume label, the same string Chapter.Volume carries.
+type VolumeTitler interface {
+	VolumeTitles(ctx context.Context, slug string) (map[string]string, error)
+}
+
 // CoverSource is a source that has a separate poster for every volume.
 type CoverSource interface {
 	VolumeCovers(ctx context.Context, slug string) (map[string]string, error)

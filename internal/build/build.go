@@ -238,6 +238,19 @@ type Options struct {
 	OnBytes func(bytes int)
 }
 
+// volumeName is what the site calls this volume ("Том 1. Детство"), if the source says so.
+func volumeName(ctx context.Context, opts Options) string {
+	titler, ok := opts.Source.(source.VolumeTitler)
+	if !ok {
+		return ""
+	}
+	titles, err := titler.VolumeTitles(ctx, opts.Title.Slug)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(titles[opts.Volume.Label])
+}
+
 // Result is a built volume.
 type Result struct {
 	Bytes    []byte
@@ -265,6 +278,7 @@ func BuildVolume(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	book := epub.Book{
+		PartTitle: volumeName(ctx, opts),
 		Metadata: epub.Metadata{
 			Title:       opts.Title.Title,
 			Series:      opts.Title.Title,
@@ -274,7 +288,7 @@ func BuildVolume(ctx context.Context, opts Options) (Result, error) {
 			Genres:      opts.Title.Genres,
 			Tags:        opts.Title.Tags,
 			SourceURL:   opts.Title.SourceURL,
-			Identifier:  fmt.Sprintf("urn:ranobelib:%s:%s", opts.Title.Slug, opts.Volume.Label),
+			Identifier:  fmt.Sprintf("urn:%s:%s:%s", opts.Source.Name(), opts.Title.Slug, opts.Volume.Label),
 			Language:    "ru",
 			ReleaseDate: opts.Title.ReleaseDate,
 		},

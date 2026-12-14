@@ -44,10 +44,13 @@ type Image struct {
 // Book is the input of Build.
 type Book struct {
 	Metadata Metadata
-	Chapters []Chapter
-	Cover    *Image
-	Images   []Image
-	Modified time.Time
+	// PartTitle names the volume and gets a page of its own before the chapters, the way the site
+	// prints "Том 1. Детство".
+	PartTitle string
+	Chapters  []Chapter
+	Cover     *Image
+	Images    []Image
+	Modified  time.Time
 }
 
 const stylesheet = `body { font-family: serif; line-height: 1.55; margin: 1.5em; }
@@ -114,6 +117,7 @@ func Build(book Book) ([]byte, error) {
 	}
 
 	hasTitlePage := book.Metadata.Description != "" || len(book.Metadata.Authors) > 0
+	part := strings.TrimSpace(book.PartTitle)
 
 	var manifest, spine strings.Builder
 	manifest.WriteString(`<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>` + "\n    ")
@@ -128,6 +132,10 @@ func Build(book Book) ([]byte, error) {
 		manifest.WriteString(`<item id="title-page" href="text/title.xhtml" media-type="application/xhtml+xml"/>` + "\n    ")
 		spine.WriteString(`<itemref idref="title-page"/>` + "\n    ")
 	}
+	if part != "" {
+		fmt.Fprintf(&manifest, `<item id="part" href="text/part.xhtml" media-type="application/xhtml+xml"/>`+"\n    ")
+		spine.WriteString(`<itemref idref="part"/>` + "\n    ")
+	}
 	for _, chapter := range chapters {
 		fmt.Fprintf(&manifest, `<item id="%s" href="%s" media-type="application/xhtml+xml"/>`+"\n    ", chapter.id, chapter.href)
 		fmt.Fprintf(&spine, `<itemref idref="%s"/>`+"\n    ", chapter.id)
@@ -138,7 +146,10 @@ func Build(book Book) ([]byte, error) {
 
 	opf := buildOPF(book.Metadata, identifier, language, modified, coverHref != "", manifest.String(), spine.String())
 
-	navEntries := make([]navEntry, 0, len(chapters))
+	navEntries := make([]navEntry, 0, len(chapters)+1)
+	if part != "" {
+		navEntries = append(navEntries, navEntry{href: "text/part.xhtml", label: part})
+	}
 	for _, chapter := range chapters {
 		navEntries = append(navEntries, navEntry{href: chapter.href, label: chapter.title})
 	}
@@ -156,6 +167,9 @@ func Build(book Book) ([]byte, error) {
 	}
 	if hasTitlePage {
 		entries = append(entries, entry{path: "OEBPS/text/title.xhtml", data: []byte(titleXHTML(book.Metadata))})
+	}
+	if part != "" {
+		entries = append(entries, entry{path: "OEBPS/text/part.xhtml", data: []byte(partXHTML(part))})
 	}
 	for i, chapter := range chapters {
 		entries = append(entries, entry{path: chapter.path, data: []byte(chapterXHTML(chapter.title, chapter.html, i))})
@@ -254,6 +268,17 @@ func coverXHTML(title, href string) string {
 <body>
 <section epub:type="cover" id="cover">
 <img class="cover-image" src="` + escape(href) + `" alt="Обложка: ` + escape(title) + `"/>
+</section>
+</body>
+</html>
+`
+}
+
+func partXHTML(title string) string {
+	return xhtmlHead(title, "../") + `
+<body>
+<section epub:type="part" id="part">
+<h1>` + escape(title) + `</h1>
 </section>
 </body>
 </html>
