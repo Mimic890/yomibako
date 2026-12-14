@@ -60,7 +60,7 @@ func TestShortSlugAndFractionalChapters(t *testing.T) {
 	if chapters[2].Index != 18.1 || chapters[2].Number != "18.1" {
 		t.Fatalf("bonus chapter = %+v, want number 18.1", chapters[2])
 	}
-	if chapters[2].DisplayTitle != "Том 2 Глава 18.1 Бонусная глава" {
+	if chapters[2].DisplayTitle != "Бонусная глава" {
 		t.Fatalf("display title = %q", chapters[2].DisplayTitle)
 	}
 	if chapters[0].Number != "0.5" {

@@ -3,6 +3,7 @@ package ranobehub
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +35,10 @@ func TestLiveChapter(t *testing.T) {
 	}
 	if len(content.Text) < 200 {
 		t.Fatalf("chapter text looks empty (%d chars)", len(content.Text))
+	}
+	// The body has to stay markup: one paragraph per paragraph of the site, not one wall of text.
+	if paragraphs := strings.Count(content.HTML, "<p>"); paragraphs < 3 {
+		t.Fatalf("chapter came back as %d paragraph(s): %.200s", paragraphs, content.HTML)
 	}
 	t.Logf("%s: %d глав, %q, %d символов, картинок %d",
 		title.Title, len(chapters), content.Title, len(content.Text), len(content.Images))

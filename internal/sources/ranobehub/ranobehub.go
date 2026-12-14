@@ -3,10 +3,12 @@ package ranobehub
 import (
 	"context"
 	"fmt"
+	stdhtml "html"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Mimic890/yomibako/internal/imgutil"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -16,6 +18,9 @@ import (
 // Source implements source.NovelSource for ranobehub.org.
 type Source struct {
 	Client *Client
+
+	mu           sync.Mutex
+	volumeTitles map[string]map[string]string
 }
 
 // New returns a source with the public defaults.
@@ -49,6 +54,9 @@ var (
 	// bookIDPattern reads the book id out of the chapter list the page renders. The JSON sits inside
 	// a script string, so the quotes around the key arrive escaped; both forms are accepted.
 	bookIDPattern = regexp.MustCompile(`bookId\\?":\s*(\d+)`)
+	// volumeTitlePattern reads the volume names the page renders: {"number":1,"title":"Том 1.
+	// Детство","statusId":2,...}. statusId keeps chapter rows (number + title too) out of the map.
+	volumeTitlePattern = regexp.MustCompile(`\\?"number\\?":(\d+),\\?"title\\?":\\?"([^"\\]{1,120})\\?",\\?"statusId\\?":`)
 )
 
 // Search implements source.Source.
@@ -179,14 +187,50 @@ func numberString(number float64) string {
 	return strconv.FormatFloat(number, 'f', -1, 64)
 }
 
+// displayTitle keeps the name the site gives a chapter ("Пролог", "Бонусная глава 5: ..."): the
+// volume is a page of its own, and a chapter is not "Том 1 Глава 2" there. The number is only a
+// fallback for a chapter the site left untitled.
 func displayTitle(volume string, number float64, name string) string {
+	if strings.TrimSpace(name) != "" {
+		return name
+	}
 	switch {
 	case volume != "" && number > 0:
-		return "Том " + volume + " Глава " + numberString(number) + " " + name
+		return "Том " + volume + " Глава " + numberString(number)
 	case number > 0:
-		return "Глава " + numberString(number) + " " + name
+		return "Глава " + numberString(number)
 	}
 	return name
+}
+
+// VolumeTitles implements source.VolumeTitler: the page names its volumes, the chapter API does not.
+// One page fetch per title is enough, so the answer is kept for the process.
+func (s *Source) VolumeTitles(ctx context.Context, slug string) (map[string]string, error) {
+	path, _ := normalizeSlug(slug)
+
+	s.mu.Lock()
+	cached, ok := s.volumeTitles[path]
+	s.mu.Unlock()
+	if ok {
+		return cached, nil
+	}
+
+	page, err := s.Client.get(ctx, s.Client.Base+"/ranobe/"+path, "text/html")
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[string]string, 32)
+	for _, match := range volumeTitlePattern.FindAllSubmatch(page, -1) {
+		titles[string(match[1])] = stdhtml.UnescapeString(string(match[2]))
+	}
+
+	s.mu.Lock()
+	if s.volumeTitles == nil {
+		s.volumeTitles = make(map[string]map[string]string, 4)
+	}
+	s.volumeTitles[path] = titles
+	s.mu.Unlock()
+	return titles, nil
 }
 
 // resolveID finds the numeric book id the API needs. A link may carry it in the slug
@@ -259,7 +303,6 @@ func (s *Source) Chapter(ctx context.Context, slug string, chapter source.Chapte
 	}
 
 	body := response.Chapter.HTML
-	body = regexp.MustCompile(`src="/(api/media/[^"]*)"`).ReplaceAllString(body, `src="$1"`)
 
 	var images []source.Image
 	names := make(map[string]string, 8)
