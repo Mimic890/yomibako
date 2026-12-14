@@ -244,6 +244,56 @@ func TestCredentialErrorOffersTheCookieField(t *testing.T) {
 	}
 }
 
+// A cookies.txt is pasted whole: tabs and line breaks have to survive the field, otherwise the
+// export is collapsed into one line the parser rightly refuses.
+func TestCookieFieldKeepsPastedExport(t *testing.T) {
+	model := testModel(t)
+	model.width, model.height = 100, 32
+	model.inputFor = "ranobehub"
+	model.openCookieField("")
+	model.screen = screenCookieInput
+
+	export := "# Netscape HTTP Cookie File\n" +
+		"#HttpOnly_ranobehub.org\tFALSE\t/\tFALSE\t0\tcf_clearance\tabc\n" +
+		"ranobehub.org\tFALSE\t/\tFALSE\t0\ttoken_rm\txyz"
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune(export)})
+
+	value := model.area.Value()
+	if strings.Contains(value, "\t") || strings.Contains(value, "\n") {
+		t.Fatalf("the export was not folded into one header: %q", value)
+	}
+	for _, wanted := range []string{"cf_clearance=abc", "token_rm=xyz"} {
+		if !strings.Contains(value, wanted) {
+			t.Fatalf("%s is missing from the header %q", wanted, value)
+		}
+	}
+	if model.err != nil {
+		t.Fatalf("a valid export was refused: %v", model.err)
+	}
+	if !strings.Contains(ansi.Strip(model.View()), "cf_clearance=abc") {
+		t.Fatalf("the header is not on screen:\n%s", model.View())
+	}
+}
+
+// An export of another site is refused instead of writing an empty header over the source's file.
+func TestCookieFieldRefusesAnotherSitesExport(t *testing.T) {
+	model := testModel(t)
+	model.width, model.height = 100, 32
+	model.inputFor = "ranobehub"
+	model.openCookieField("")
+	model.screen = screenCookieInput
+
+	export := "# Netscape HTTP Cookie File\nexample.com\tFALSE\t/\tFALSE\t0\tx\t1"
+	model.Update(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune(export)})
+
+	if model.err == nil {
+		t.Fatalf("an export of another site was accepted: %q", model.area.Value())
+	}
+	if model.area.Value() != "" {
+		t.Fatalf("the field kept %q", model.area.Value())
+	}
+}
+
 // keyOf builds the key message bubbletea sends for one name.
 func keyOf(name string) tea.KeyMsg {
 	switch name {

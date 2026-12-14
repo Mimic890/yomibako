@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -20,6 +22,7 @@ import (
 	"github.com/Mimic890/yomibako/internal/app"
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/check"
+	"github.com/Mimic890/yomibako/internal/cookies"
 	"github.com/Mimic890/yomibako/internal/logx"
 	"github.com/Mimic890/yomibako/internal/pipeline"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -219,6 +222,9 @@ type Model struct {
 	menuItems []menuItem
 	input     textinput.Model
 	inputFor  string
+	// area is the cookie editor: a cookies.txt is a block of tab separated lines, and the
+	// single-line field turned a paste into one unparsable line.
+	area textarea.Model
 
 	spinner spinner.Model
 
@@ -288,6 +294,14 @@ func newModel(a *app.App, sink *logSink) *Model {
 	input.CharLimit = 0
 	input.Prompt = "> "
 
+	area := textarea.New()
+	area.Placeholder = "вставь строку Cookie: ***; ..."
+	area.CharLimit = 0
+	area.ShowLineNumbers = false
+	area.Prompt = ""
+	area.SetWidth(60)
+	area.SetHeight(4)
+
 	spin := spinner.New()
 	spin.Spinner = spinner.Dot
 	spin.Style = styleAccent
@@ -299,6 +313,7 @@ func newModel(a *app.App, sink *logSink) *Model {
 		screen:    screenMenu,
 		menuItems: menu,
 		input:     input,
+		area:      area,
 		spinner:   spin,
 		chosen:    map[string]bool{},
 	}
@@ -569,9 +584,17 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
+	// A pasted cookies.txt never reaches the editor as is: the widget turns tabs into spaces, and an
+	// export is tab separated, so the whole line became unparsable. The paste is folded into one
+	// Cookie header here, and the user sees exactly what is going to be written.
+	if purpose == "cookie" && key.Paste {
+		m.pasteCookie(string(key.Runes))
+		return m, nil
+	}
 	switch key.String() {
 	case "esc":
 		m.input.Blur()
+		m.area.Blur()
 		m.screen = screenMenu
 		if purpose == "cookie" {
 			m.screen = screenCookies
@@ -584,6 +607,9 @@ func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		value := strings.TrimSpace(m.input.Value())
+		if purpose == "cookie" {
+			value = strings.TrimSpace(m.area.Value())
+		}
 		if value == "" {
 			return m, nil
 		}
@@ -600,12 +626,43 @@ func (m *Model) keyInput(key tea.KeyMsg, purpose string) (tea.Model, tea.Cmd) {
 		m.busy = true
 		m.status = "сохраняю куки..."
 		name := m.inputFor
+		m.area.Blur()
 		return m, m.saveCookie(name, []byte(value))
 	}
 
 	var cmd tea.Cmd
+	if purpose == "cookie" {
+		m.area, cmd = m.area.Update(key)
+		return m, cmd
+	}
 	m.input, cmd = m.input.Update(key)
 	return m, cmd
+}
+
+// openCookieField empties the editor for the next paste. The field is a textarea on purpose: a
+// cookies.txt is several tab separated lines, and collapsing them into one line made the export
+// unparsable.
+func (m *Model) openCookieField(placeholder string) tea.Cmd {
+	m.area.SetValue("")
+	m.area.Placeholder = placeholder
+	return m.area.Focus()
+}
+
+// pasteCookie turns a pasted header or browser export into the one Cookie line the source will get.
+func (m *Model) pasteCookie(text string) {
+	header, err := cookies.Normalize([]byte(text), m.app.Registry.Hosts(m.inputFor))
+	if err != nil {
+		m.err = err
+		return
+	}
+	if strings.TrimSpace(header) == "" {
+		// The export belongs to other sites: saving it would wipe the source's cookies.
+		m.err = fmt.Errorf("во вставке нет кук для %s", m.app.Registry.Host(m.inputFor))
+		return
+	}
+	m.err = nil
+	m.area.SetValue(header)
+	m.status = "вставлено кук: " + strconv.Itoa(len(strings.Split(header, "; ")))
 }
 
 func (m *Model) keyVolumes(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1033,11 +1090,9 @@ func (m *Model) keyCookies(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.cookies) > 0 {
 			name := m.cookies[m.cursor].Name
 			m.inputFor = name
-			m.input.SetValue("")
-			m.input.Placeholder = "вставь строку Cookie: ***; ..."
-			m.input.Focus()
+			cmd := m.openCookieField("вставь строку Cookie: ***; ...")
 			m.screen = screenCookieInput
-			return m, textinput.Blink
+			return m, cmd
 		}
 	}
 	return m, nil
@@ -1051,12 +1106,10 @@ func (m *Model) openCookieFix() (tea.Cmd, bool) {
 	}
 	m.fixCookie = true
 	m.inputFor = name
-	m.input.SetValue("")
-	m.input.Placeholder = "вставь строку Cookie с " + m.app.Registry.Host(name) + ": ***; ..."
-	m.input.Focus()
+	cmd := m.openCookieField("вставь строку Cookie с " + m.app.Registry.Host(name) + ": ***; ...")
 	m.screen = screenCookieInput
 	m.status = "нужны свежие куки " + m.app.Registry.Label(name)
-	return textinput.Blink, true
+	return cmd, true
 }
 
 // cookieSource is the source of the request that failed: the opened title, the link being read, or
@@ -2046,8 +2099,17 @@ func (m *Model) viewCookies(width, height int) string {
 
 func (m *Model) viewCookieInput(width, height int) string {
 	title := fmt.Sprintf("куки для %s (%s)", m.app.Registry.Label(m.inputFor), m.app.Registry.Host(m.inputFor))
+	room := height - 6
+	if room < 3 {
+		room = 3
+	}
+	if room > 12 {
+		room = 12
+	}
+	m.area.SetWidth(width - 8)
+	m.area.SetHeight(room)
 	lines := []string{
-		m.input.View(), "",
+		strings.TrimRight(m.area.View(), "\n"), "",
 		styleMuted.Render("строка из DevTools: значение заголовка Cookie или сам заголовок"),
 		styleMuted.Render("можно вставить и cookies.txt из экспорта браузера"),
 	}
