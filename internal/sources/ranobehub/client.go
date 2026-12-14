@@ -99,10 +99,12 @@ func (c *Client) FetchImage(ctx context.Context, rawURL string) (source.Image, e
 // ── API shapes ────────────────────────────────────────────────────────────────────────────────
 
 type chapterItem struct {
-	ID     int    `json:"id"`
-	Volume int    `json:"volume"`
-	Number int    `json:"number"`
-	Title  string `json:"title"`
+	ID     int `json:"id"`
+	Volume int `json:"volume"`
+	// Number is a float: bonus and illustration chapters are numbered 0.5 or 18.1, and an int field
+	// makes encoding/json refuse the whole list.
+	Number float64 `json:"number"`
+	Title  string  `json:"title"`
 }
 
 type chaptersResponse struct {

@@ -46,6 +46,9 @@ var (
 	coverPattern  = regexp.MustCompile(`/_next/image\?url=([^"&]+)`)
 	authorPattern = regexp.MustCompile(`(?is)book-author-byline[\s\S]{0,400}?<a[^>]*>([\s\S]{0,200}?)</a>`)
 	tagPattern    = regexp.MustCompile(`<[^>]+>`)
+	// bookIDPattern reads the book id out of the chapter list the page renders. The JSON sits inside
+	// a script string, so the quotes around the key arrive escaped; both forms are accepted.
+	bookIDPattern = regexp.MustCompile(`bookId\\?":\s*(\d+)`)
 )
 
 // Search implements source.Source.
@@ -85,8 +88,9 @@ func bookslug(slug string) string {
 // Title implements source.Source by reading the card from the page.
 func (s *Source) Title(ctx context.Context, slug string) (source.Title, error) {
 	path, id := normalizeSlug(slug)
-	if id == 0 {
-		return source.Title{}, fmt.Errorf("ranobehub: не разобрал ссылку %q", slug)
+	id, err := s.resolveID(ctx, path, id)
+	if err != nil {
+		return source.Title{}, err
 	}
 
 	page, err := s.Client.get(ctx, s.Client.Base+"/ranobe/"+path, "text/html")
@@ -120,7 +124,7 @@ func (s *Source) Title(ctx context.Context, slug string) (source.Title, error) {
 	}
 
 	return source.Title{
-		Slug:        path,
+		Slug:        canonicalSlug(id, path),
 		Title:       title,
 		Description: description,
 		Authors:     authors,
@@ -131,9 +135,10 @@ func (s *Source) Title(ctx context.Context, slug string) (source.Title, error) {
 
 // Chapters implements source.Source. The API pages through chapters 250 at a time.
 func (s *Source) Chapters(ctx context.Context, slug string) ([]source.Chapter, error) {
-	_, id := normalizeSlug(slug)
-	if id == 0 {
-		return nil, fmt.Errorf("ranobehub: не разобрал ссылку %q", slug)
+	path, id := normalizeSlug(slug)
+	id, err := s.resolveID(ctx, path, id)
+	if err != nil {
+		return nil, err
 	}
 
 	const pageSize = 250
@@ -157,9 +162,9 @@ func (s *Source) Chapters(ctx context.Context, slug string) ([]source.Chapter, e
 			volume = strconv.Itoa(item.Volume)
 		}
 		chapter := source.Chapter{
-			Index:  float64(item.Number),
+			Index:  item.Number,
 			Volume: volume,
-			Number: strconv.Itoa(item.Number),
+			Number: numberString(item.Number),
 			Name:   item.Title,
 			Ref:    strconv.Itoa(item.ID),
 		}
@@ -169,14 +174,68 @@ func (s *Source) Chapters(ctx context.Context, slug string) ([]source.Chapter, e
 	return chapters, nil
 }
 
-func displayTitle(volume string, number int, name string) string {
+// numberString prints a chapter number the way the site does: "18.1", not "18.100000".
+func numberString(number float64) string {
+	return strconv.FormatFloat(number, 'f', -1, 64)
+}
+
+func displayTitle(volume string, number float64, name string) string {
 	switch {
 	case volume != "" && number > 0:
-		return fmt.Sprintf("Том %s Глава %d %s", volume, number, name)
+		return "Том " + volume + " Глава " + numberString(number) + " " + name
 	case number > 0:
-		return fmt.Sprintf("Глава %d %s", number, name)
+		return "Глава " + numberString(number) + " " + name
 	}
 	return name
+}
+
+// resolveID finds the numeric book id the API needs. A link may carry it in the slug
+// ("1246-mushoku-tensei-ln"), but the site also answers a short slug ("mushoku-tensei-ln") and then
+// only the chapter list it renders says which book that is. The most common bookId on the page wins,
+// so a nearby "similar titles" block cannot hijack the answer.
+func (s *Source) resolveID(ctx context.Context, path string, id int) (int, error) {
+	if id > 0 {
+		return id, nil
+	}
+	page, err := s.Client.get(ctx, s.Client.Base+"/ranobe/"+path, "text/html")
+	if err != nil {
+		return 0, err
+	}
+	if found := frequentID(bookIDPattern.FindAllSubmatch(page, -1)); found > 0 {
+		return found, nil
+	}
+	return 0, fmt.Errorf("ranobehub: не разобрал ссылку %q: на странице нет номера тайтла", path)
+}
+
+// frequentID picks the book id the page mentions most often.
+func frequentID(matches [][][]byte) int {
+	counts := make(map[int]int, len(matches))
+	for _, match := range matches {
+		if id, err := strconv.Atoi(string(match[1])); err == nil && id > 0 {
+			counts[id]++
+		}
+	}
+	best, bestCount := 0, 0
+	for id, count := range counts {
+		if count > bestCount || (count == bestCount && id < best) {
+			best, bestCount = id, count
+		}
+	}
+	return best
+}
+
+// canonicalSlug is what state.json keeps: "1246-mushoku-tensei-ln". The page redirects that form to
+// the short slug, and the id in it saves a round trip when the chapters are read later.
+func canonicalSlug(id int, path string) string {
+	if path == strconv.Itoa(id) {
+		return path
+	}
+	if index := strings.Index(path, "-"); index > 0 {
+		if _, err := strconv.Atoi(path[:index]); err == nil {
+			return path
+		}
+	}
+	return strconv.Itoa(id) + "-" + path
 }
 
 // chapterID digs the chapter id out of the value stored when the list was read.
