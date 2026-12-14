@@ -105,6 +105,9 @@ type chapterItem struct {
 	// makes encoding/json refuse the whole list.
 	Number float64 `json:"number"`
 	Title  string  `json:"title"`
+	// ChangedAt moves when the translation of the chapter is re-released or the chapter is edited,
+	// which is how a finished file still turns out to hold an outdated text.
+	ChangedAt *string `json:"changedAt"`
 }
 
 type chaptersResponse struct {

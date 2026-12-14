@@ -469,16 +469,19 @@ func (a *App) plan(tracked *state.Title, title source.Title, selected []build.Vo
 		for _, volume := range selected {
 			for _, chapter := range volume.Chapters {
 				label := chapter.DisplayTitle
-				if a.Built(tracked, label) {
-					continue
-				}
-				units = append(units, pipeline.Unit{Volume: build.Volume{
+				single := build.Volume{
 					Label:    label,
 					Display:  chapter.DisplayTitle,
 					Parent:   volume.Label,
 					Number:   volume.Number,
 					Chapters: []source.Chapter{chapter},
-				}})
+				}
+				// A chapter file whose text the site replaced is written again, exactly like a
+				// chapter that is not there yet.
+				if a.Built(tracked, label) && len(check.Changed(*tracked, single)) == 0 {
+					continue
+				}
+				units = append(units, pipeline.Unit{Volume: single})
 			}
 		}
 		return units
@@ -488,6 +491,7 @@ func (a *App) plan(tracked *state.Title, title source.Title, selected []build.Vo
 		path, recorded := a.pathOf(tracked, volume.Label)
 		built := recorded && fileExists(path)
 		missing := check.Missing(*tracked, volume)
+		changed := check.Changed(*tracked, volume)
 		switch {
 		case !built:
 			// Nowhere to append to: the file is written as usual, in the place the record knew.
@@ -496,6 +500,10 @@ func (a *App) plan(tracked *state.Title, title source.Title, selected []build.Vo
 				unit.Path = path
 			}
 			units = append(units, unit)
+		case len(changed) > 0:
+			// The text of a chapter inside a finished file cannot be replaced by appending: the
+			// volume is built again from the site.
+			units = append(units, pipeline.Unit{Volume: volume, Path: path})
 		case len(missing) == 0:
 			// The file holds everything the site has.
 		case update == UpdateRebuild || !check.Known(*tracked, volume):
@@ -522,6 +530,11 @@ func (a *App) NeedsUpdate(title *state.Title, volumes []build.Volume, layout str
 	for _, volume := range volumes {
 		path, recorded := a.pathOf(title, volume.Label)
 		if !recorded || !fileExists(path) {
+			continue
+		}
+		if len(check.Changed(*title, volume)) > 0 {
+			// A volume whose text changed is rebuilt whatever the answer would be, so there is no
+			// real choice to offer.
 			continue
 		}
 		if len(check.Missing(*title, volume)) > 0 {
@@ -593,6 +606,7 @@ func (a *App) record(src source.Source, title source.Title, layout, format strin
 		Number:   result.Number,
 		Chapters: result.Chapters,
 		IDs:      result.IDs,
+		Dates:    result.Dates,
 		Pages:    result.Pages,
 		File:     relativeTo(dir, result.Path),
 		Size:     int64(result.Size),
@@ -603,12 +617,30 @@ func (a *App) record(src source.Source, title source.Title, layout, format strin
 		if old, ok := entry.Volume(result.Label); ok {
 			volume.Chapters = old.Chapters + result.Added
 			volume.IDs = mergeIDs(old.IDs, result.IDs)
+			volume.Dates = mergeDates(old.Dates, result.Dates)
 			volume.BuiltAt = old.BuiltAt
 		}
 	}
 	entry.SetVolume(volume)
 	entry.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	_ = a.Save()
+}
+
+// mergeDates joins the change times of an old record and the chapters just added; a fresh date wins.
+func mergeDates(old, added map[string]string) map[string]string {
+	if len(old) == 0 && len(added) == 0 {
+		return nil
+	}
+	dates := make(map[string]string, len(old)+len(added))
+	for id, at := range old {
+		dates[id] = at
+	}
+	for id, at := range added {
+		if at >= dates[id] {
+			dates[id] = at
+		}
+	}
+	return dates
 }
 
 // mergeIDs joins the chapter identities of an old record and the ones just added, keeping the

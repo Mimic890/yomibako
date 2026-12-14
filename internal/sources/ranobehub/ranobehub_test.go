@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // page is what a title page renders for a short slug: the card, and the chapter list with the book
@@ -26,9 +27,9 @@ func TestShortSlugAndFractionalChapters(t *testing.T) {
 			_, _ = w.Write([]byte(page))
 		case r.URL.Path == "/api/books/1246/chapters":
 			_, _ = w.Write([]byte(`{"items":[
-				{"id":1,"volume":2,"number":0.5,"title":"Вступительные иллюстрации"},
-				{"id":2,"volume":2,"number":1,"title":"Начало"},
-				{"id":3,"volume":2,"number":18.1,"title":"Бонусная глава"}
+				{"id":1,"volume":2,"number":0.5,"title":"Вступительные иллюстрации","changedAt":"2022-08-09T15:26:30.000Z"},
+				{"id":2,"volume":2,"number":1,"title":"Начало","changedAt":"2026-12-07T05:13:14.000Z"},
+				{"id":3,"volume":2,"number":18.1,"title":"Бонусная глава","changedAt":null}
 			],"total":3}`))
 		default:
 			http.NotFound(w, r)
@@ -65,6 +66,13 @@ func TestShortSlugAndFractionalChapters(t *testing.T) {
 	}
 	if chapters[0].Number != "0.5" {
 		t.Fatalf("illustration chapter = %q, want 0.5", chapters[0].Number)
+	}
+	// The change time is what tells a rewritten translation from a chapter nobody touched.
+	if want := "2026-12-07T05:13:14Z"; chapters[1].Updated.UTC().Format(time.RFC3339) != want {
+		t.Fatalf("chapter updated = %v, want %s", chapters[1].Updated, want)
+	}
+	if !chapters[2].Updated.IsZero() {
+		t.Fatalf("a null changedAt became %v", chapters[2].Updated)
 	}
 }
 

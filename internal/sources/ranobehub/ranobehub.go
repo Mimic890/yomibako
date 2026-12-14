@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Mimic890/yomibako/internal/imgutil"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -170,16 +171,29 @@ func (s *Source) Chapters(ctx context.Context, slug string) ([]source.Chapter, e
 			volume = strconv.Itoa(item.Volume)
 		}
 		chapter := source.Chapter{
-			Index:  item.Number,
-			Volume: volume,
-			Number: numberString(item.Number),
-			Name:   item.Title,
-			Ref:    strconv.Itoa(item.ID),
+			Index:   item.Number,
+			Volume:  volume,
+			Number:  numberString(item.Number),
+			Name:    item.Title,
+			Ref:     strconv.Itoa(item.ID),
+			Updated: chapterTime(item.ChangedAt),
 		}
 		chapter.DisplayTitle = displayTitle(volume, item.Number, item.Title)
 		chapters = append(chapters, chapter)
 	}
 	return chapters, nil
+}
+
+// chapterTime reads the time the API reports, or the zero time when it is missing or broken.
+func chapterTime(value *string) time.Time {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return time.Time{}
+	}
+	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(*value))
+	if err != nil {
+		return time.Time{}
+	}
+	return at
 }
 
 // numberString prints a chapter number the way the site does: "18.1", not "18.100000".

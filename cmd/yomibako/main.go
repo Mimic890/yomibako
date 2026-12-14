@@ -1145,6 +1145,8 @@ type grown struct {
 	Label string `json:"label"`
 	Have  int    `json:"have"`
 	Site  int    `json:"site"`
+	// Changed is how many chapters the site has rewritten inside the file that is already here.
+	Changed int `json:"changed,omitempty"`
 }
 
 func newsJSON(reports []check.Report) []newJSON {
@@ -1165,7 +1167,12 @@ func newsJSON(reports []check.Report) []newJSON {
 			item.New = append(item.New, volume.Label)
 		}
 		for _, update := range report.Updated {
-			item.Grown = append(item.Grown, grown{Label: update.Label, Have: update.Have, Site: update.Site})
+			item.Grown = append(item.Grown, grown{
+				Label:   update.Label,
+				Have:    update.Have,
+				Site:    update.Site,
+				Changed: len(update.Changed),
+			})
 		}
 		out = append(out, item)
 	}

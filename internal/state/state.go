@@ -25,6 +25,9 @@ type Volume struct {
 	// IDs are the chapters the file holds, in reading order. A count alone cannot say which
 	// chapters are missing from a file that grew on the site.
 	IDs []string `json:"ids,omitempty"`
+	// Dates is the moment the site last changed each of those chapters. Without it a file that holds
+	// every chapter still holds an outdated translation, and nothing would say so.
+	Dates map[string]string `json:"dates,omitempty"`
 	// Pages is how many page images a comic file holds.
 	Pages int `json:"pages,omitempty"`
 	// File is the path of the built file, relative to the title directory when possible.
@@ -206,6 +209,19 @@ func (t *Title) ChapterIDs(volumeLabel string) (map[string]bool, bool) {
 		}
 	}
 	return ids, known
+}
+
+// ChapterDates collects the change times recorded for a volume, keyed by chapter identity.
+func (t *Title) ChapterDates(volumeLabel string) map[string]string {
+	dates := make(map[string]string, 64)
+	for _, volume := range t.Entries(volumeLabel) {
+		for id, at := range volume.Dates {
+			if at > dates[id] {
+				dates[id] = at
+			}
+		}
+	}
+	return dates
 }
 
 // Downloaded says how many chapters of a volume are on disk, whichever layout the title uses: a

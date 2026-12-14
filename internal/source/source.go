@@ -8,6 +8,7 @@ package source
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ErrCredentials marks a failure the user can fix with fresh cookies: the site wants a logged-in
@@ -76,6 +77,9 @@ type Chapter struct {
 	BranchID     int
 	// Ref is the source's own identifier for the chapter, used when fetching its body.
 	Ref string
+	// Updated is when the source last changed the chapter: a re-released translation, an edit. The
+	// zero value means the source does not say, and then the chapter is never "changed".
+	Updated time.Time
 	// Branches is how many translation variants the source lists for this chapter. The chapter
 	// itself is one, but readers that list every variant show more entries than there are chapters.
 	Branches int

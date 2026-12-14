@@ -59,8 +59,10 @@ type Result struct {
 	Number   int
 	Chapters int
 	// Added is how many chapters this run fetched: for a merge it is less than Chapters.
-	Added    int
-	IDs      []string
+	Added int
+	IDs   []string
+	// Dates is the site's change time of each of those chapters, for the state file.
+	Dates    map[string]string
 	Pages    int
 	Path     string
 	Size     int
@@ -163,6 +165,7 @@ func runNovel(ctx context.Context, opts Options) ([]Result, error) {
 			Parent: volume.Parent,
 			Number: volume.Number,
 			IDs:    build.ChapterKeys(volume.Chapters),
+			Dates:  build.ChapterDates(volume.Chapters),
 			Merged: unit.Merge,
 		}
 		if unit.Merge {
@@ -261,6 +264,7 @@ func runManga(ctx context.Context, opts Options) ([]Result, error) {
 			Parent: volume.Parent,
 			Number: volume.Number,
 			IDs:    build.ChapterKeys(volume.Chapters),
+			Dates:  build.ChapterDates(volume.Chapters),
 			Merged: unit.Merge,
 		}
 

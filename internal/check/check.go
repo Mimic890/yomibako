@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Mimic890/yomibako/internal/build"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -22,6 +23,9 @@ type Update struct {
 	Site  int
 	// Missing is how many chapters of the volume are not inside the file yet.
 	Missing int
+	// Changed lists the chapters that are inside the file but whose text the site has replaced: the
+	// translation was re-released or the chapter was edited. The count alone would say "nothing new".
+	Changed []source.Chapter
 }
 
 // Report is the result for one title.
@@ -61,7 +65,8 @@ func FromVolumes(src source.Source, title state.Title, volumes []build.Volume) R
 			continue
 		}
 		missing := Missing(title, volume)
-		if len(missing) == 0 {
+		changed := Changed(title, volume)
+		if len(missing) == 0 && len(changed) == 0 {
 			continue
 		}
 		report.Updated = append(report.Updated, Update{
@@ -69,6 +74,7 @@ func FromVolumes(src source.Source, title state.Title, volumes []build.Volume) R
 			Have:    len(volume.Chapters) - len(missing),
 			Site:    len(volume.Chapters),
 			Missing: len(missing),
+			Changed: changed,
 		})
 	}
 	return report
@@ -112,6 +118,35 @@ func Missing(title state.Title, volume build.Volume) []source.Chapter {
 	return out
 }
 
+// Changed lists the chapters already inside a recorded volume whose text the site has replaced
+// since the file was written. A record without dates cannot tell - an older version did not store
+// them - and then nothing is reported, which is the honest answer: the file has to be rebuilt once
+// for the comparison to start working.
+func Changed(title state.Title, volume build.Volume) []source.Chapter {
+	recorded := title.ChapterDates(recordedLabel(title.Layout, volume.Label))
+	if len(recorded) == 0 {
+		return nil
+	}
+	changed := make([]source.Chapter, 0, 4)
+	for _, chapter := range volume.Chapters {
+		if chapter.Updated.IsZero() {
+			continue
+		}
+		at, known := recorded[build.ChapterKey(chapter)]
+		if !known {
+			continue
+		}
+		was, err := time.Parse(time.RFC3339, at)
+		if err != nil {
+			continue
+		}
+		if chapter.Updated.After(was) {
+			changed = append(changed, chapter)
+		}
+	}
+	return changed
+}
+
 // Known says whether the state knows which chapters a volume holds. A record written by an older
 // version only knows how many, and a file like that must be rebuilt rather than appended to.
 func Known(title state.Title, volume build.Volume) bool {
@@ -151,17 +186,49 @@ func (r Report) Summary() string {
 	if len(r.New) > 0 {
 		out += fmt.Sprintf("новых томов: %d (%s)", len(r.New), labels(r.New))
 	}
-	if len(r.Updated) > 0 {
+	grown := make([]Update, 0, len(r.Updated))
+	edited := make([]Update, 0, len(r.Updated))
+	for _, update := range r.Updated {
+		if update.Missing > 0 {
+			grown = append(grown, update)
+		}
+		if len(update.Changed) > 0 {
+			edited = append(edited, update)
+		}
+	}
+	if len(grown) > 0 {
 		if out != "" {
 			out += ", "
 		}
-		out += "выросли: "
-		for i, update := range r.Updated {
-			if i > 0 {
-				out += ", "
-			}
-			out += fmt.Sprintf("%s (%d → %d глав)", build.VolumeTitle(update.Label), update.Have, update.Site)
+		out += "выросли: " + grownText(grown)
+	}
+	if len(edited) > 0 {
+		if out != "" {
+			out += ", "
 		}
+		out += "обновился перевод: " + editedText(edited)
+	}
+	return out
+}
+
+func grownText(updates []Update) string {
+	out := ""
+	for i, update := range updates {
+		if i > 0 {
+			out += ", "
+		}
+		out += fmt.Sprintf("%s (%d → %d глав)", build.VolumeTitle(update.Label), update.Have, update.Site)
+	}
+	return out
+}
+
+func editedText(updates []Update) string {
+	out := ""
+	for i, update := range updates {
+		if i > 0 {
+			out += ", "
+		}
+		out += fmt.Sprintf("%s (%d глав)", build.VolumeTitle(update.Label), len(update.Changed))
 	}
 	return out
 }

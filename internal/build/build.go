@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Mimic890/yomibako/internal/epub"
 	"github.com/Mimic890/yomibako/internal/source"
@@ -192,6 +193,19 @@ func ChapterKeys(chapters []source.Chapter) []string {
 		keys = append(keys, ChapterKey(chapter))
 	}
 	return keys
+}
+
+// ChapterDates maps the identities stored in the state file to the moment the source last changed
+// the chapter, so a chapter whose translation was re-released is noticed later.
+func ChapterDates(chapters []source.Chapter) map[string]string {
+	dates := make(map[string]string, len(chapters))
+	for _, chapter := range chapters {
+		if chapter.Updated.IsZero() {
+			continue
+		}
+		dates[ChapterKey(chapter)] = chapter.Updated.UTC().Format(time.RFC3339)
+	}
+	return dates
 }
 
 // Variants counts every translation variant of every chapter, which is the number a reader that
