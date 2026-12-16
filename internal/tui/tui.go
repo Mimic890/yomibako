@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,6 +131,7 @@ const (
 	screenSync
 	screenPick
 	screenUpdate
+	screenDelete
 )
 
 type menuItem struct {
@@ -256,6 +258,17 @@ type Model struct {
 	// newsCursor and titleCursor walk the lists of the check screen and of the titles screen.
 	newsCursor  int
 	titleCursor int
+
+	// The two title lists share a search line and a sort order. Both are view state: nothing about
+	// them is written into state.json, and they live until the program exits.
+	filter    string
+	searching bool
+	sortBy    sortMode
+
+	// deleteTarget is the title the delete question asks about, deleteFrom the list to go back to.
+	deleteTarget state.Title
+	deleteFrom   screen
+	deletePick   int
 
 	// progress
 	startedAt    time.Time
@@ -455,7 +468,7 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// The site turned the request away: enter opens the field for fresh cookies on any screen the
 	// error is shown over, and the retry starts by itself once they are saved.
-	if m.err != nil && key.String() == "enter" && m.screen != screenCookieInput && errors.Is(m.err, source.ErrCredentials) {
+	if m.err != nil && key.String() == "enter" && m.screen != screenCookieInput && !m.searching && errors.Is(m.err, source.ErrCredentials) {
 		if cmd, ok := m.openCookieFix(); ok {
 			return m, cmd
 		}
@@ -478,6 +491,8 @@ func (m *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keySync(key)
 	case screenPick:
 		return m.keyPick(key)
+	case screenDelete:
+		return m.keyDelete(key)
 	case screenCheck:
 		return m.keyCheck(key)
 	case screenTitles:
@@ -555,9 +570,11 @@ func (m *Model) choose(index int) (tea.Model, tea.Cmd) {
 		m.flow = "get"
 		m.pickTitles = m.app.State.Titles
 		m.pickCursor = 0
+		m.startList()
 		m.screen = screenPick
 		return m, nil
 	case 2:
+		m.startList()
 		m.screen = screenTitles
 		return m, nil
 	case 3:
@@ -853,22 +870,40 @@ func (m *Model) pending() ([]string, int) {
 
 // keyPick chooses a tracked title to download.
 func (m *Model) keyPick(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.searching {
+		return m.keySearch(key)
+	}
+	visible := m.viewedTitles()
 	switch key.String() {
 	case "esc", "q":
+		if key.String() == "esc" && strings.TrimSpace(m.filter) != "" {
+			m.filter = ""
+			m.pickCursor = 0
+			return m, nil
+		}
+		m.leaveList()
 		m.screen = screenMenu
 	case "up", "k":
 		if m.pickCursor > 0 {
 			m.pickCursor--
 		}
 	case "down", "j":
-		if m.pickCursor < len(m.pickTitles)-1 {
+		if m.pickCursor < len(visible)-1 {
 			m.pickCursor++
 		}
+	case "/":
+		return m.openSearch()
+	case "f":
+		m.nextSort()
+	case "d", "delete":
+		if m.pickCursor >= 0 && m.pickCursor < len(visible) {
+			m.askDelete(visible[m.pickCursor], screenPick)
+		}
 	case "enter":
-		if len(m.pickTitles) == 0 {
+		if len(visible) == 0 {
 			return m, nil
 		}
-		m.link = m.pickTitles[m.pickCursor].Name
+		m.link = visible[m.pickCursor].Name
 		m.busy = true
 		m.status = "читаю тома с сайта..."
 		return m, m.loadVolumes(m.link)
@@ -995,10 +1030,21 @@ func (m *Model) keyUpdate(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 // keyTitles walks the tracked titles and lets s change whether a title is finished. A finished
-// title is skipped by the news check, so the key is also the way to bring one back.
+// title is skipped by the news check, so the key is also the way to bring one back. d asks what to
+// delete, / searches the list, f changes the order.
 func (m *Model) keyTitles(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.searching {
+		return m.keySearch(key)
+	}
+	visible := m.viewedTitles()
 	switch key.String() {
 	case "esc", "q", "enter":
+		if key.String() == "esc" && strings.TrimSpace(m.filter) != "" {
+			m.filter = ""
+			m.titleCursor = 0
+			return m, nil
+		}
+		m.leaveList()
 		m.screen = screenMenu
 		m.status = ""
 	case "up", "k":
@@ -1006,15 +1052,253 @@ func (m *Model) keyTitles(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.titleCursor--
 		}
 	case "down", "j":
-		if m.titleCursor < len(m.app.State.Titles)-1 {
+		if m.titleCursor < len(visible)-1 {
 			m.titleCursor++
 		}
 	case "s":
-		if m.titleCursor >= 0 && m.titleCursor < len(m.app.State.Titles) {
-			m.cycleStatus(m.app.State.Titles[m.titleCursor])
+		if m.titleCursor >= 0 && m.titleCursor < len(visible) {
+			m.cycleStatus(visible[m.titleCursor])
+		}
+	case "/":
+		return m.openSearch()
+	case "f":
+		m.nextSort()
+	case "d", "delete":
+		if m.titleCursor >= 0 && m.titleCursor < len(visible) {
+			m.askDelete(visible[m.titleCursor], screenTitles)
 		}
 	}
 	return m, nil
+}
+
+// sortMode is the order the title lists are shown in; f cycles through the names.
+type sortMode int
+
+const (
+	sortByName sortMode = iota
+	sortBySource
+	sortByLocal
+)
+
+var sortTitles = [...]string{"имя", "источник", "с файлами"}
+
+// deleteOptions is the question a delete key asks: the folder, the record, or both.
+var deleteOptions = []string{
+	"только локальные файлы и папку",
+	"только из базы (state.json)",
+	"и локально, и из базы",
+}
+
+var deleteKinds = []app.DeleteKind{app.DeleteFiles, app.DeleteRecord, app.DeleteBoth}
+
+// startList opens a title list clean: no stale filter, no cursor from another list.
+func (m *Model) startList() {
+	m.filter = ""
+	m.searching = false
+	m.input.Blur()
+	m.titleCursor, m.pickCursor = 0, 0
+}
+
+// leaveList closes a title list: the filter belongs to the list, not to the program.
+func (m *Model) leaveList() {
+	m.filter = ""
+	m.searching = false
+	m.input.Blur()
+}
+
+// listTitles is the unfiltered list of the current screen.
+func (m *Model) listTitles() []state.Title {
+	if m.screen == screenPick || (m.screen == screenDelete && m.deleteFrom == screenPick) {
+		return m.pickTitles
+	}
+	return m.app.State.Titles
+}
+
+// viewedTitles is the active list after the search filter and the sort order. Sorting and
+// filtering happen on a copy: state.json keeps its own order.
+func (m *Model) viewedTitles() []state.Title {
+	base := m.listTitles()
+	needle := strings.ToLower(strings.TrimSpace(m.filter))
+	out := make([]state.Title, 0, len(base))
+	for _, title := range base {
+		if needle != "" && !strings.Contains(strings.ToLower(title.Name), needle) {
+			continue
+		}
+		out = append(out, title)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		left, right := out[i], out[j]
+		if m.sortBy == sortBySource {
+			ls := strings.ToLower(m.app.Registry.Label(left.Source))
+			rs := strings.ToLower(m.app.Registry.Label(right.Source))
+			if ls != rs {
+				return ls < rs
+			}
+		}
+		if m.sortBy == sortByLocal {
+			ll, rl := m.hasLocalFiles(left), m.hasLocalFiles(right)
+			if ll != rl {
+				return ll
+			}
+		}
+		ln, rn := strings.ToLower(left.Name), strings.ToLower(right.Name)
+		if ln != rn {
+			return ln < rn
+		}
+		return left.Slug < right.Slug
+	})
+	return out
+}
+
+// hasLocalFiles says whether at least one volume of the title is on the disk right now: "с файлами"
+// answers what is actually here, not what state.json remembers.
+func (m *Model) hasLocalFiles(title state.Title) bool {
+	for _, volume := range title.Volumes {
+		if m.app.Built(&title, volume.Label) {
+			return true
+		}
+	}
+	return false
+}
+
+// openSearch opens the search line over the current title list.
+func (m *Model) openSearch() (tea.Model, tea.Cmd) {
+	m.searching = true
+	m.filter = ""
+	m.input.SetValue("")
+	m.input.Placeholder = "часть названия тайтла"
+	m.input.Focus()
+	m.titleCursor, m.pickCursor = 0, 0
+	return m, textinput.Blink
+}
+
+// keySearch edits the search line: typing filters the list at once, enter keeps the filter and
+// hands the arrows back to the list, esc drops it.
+func (m *Model) keySearch(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.searching = false
+		m.filter = ""
+		m.input.Blur()
+		m.titleCursor, m.pickCursor = 0, 0
+		return m, nil
+	case "enter":
+		m.searching = false
+		m.input.Blur()
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(key)
+	m.filter = m.input.Value()
+	m.titleCursor, m.pickCursor = 0, 0
+	return m, cmd
+}
+
+// nextSort goes имя → источник → с файлами → имя.
+func (m *Model) nextSort() {
+	m.sortBy = (m.sortBy + 1) % sortMode(len(sortTitles))
+	m.titleCursor, m.pickCursor = 0, 0
+}
+
+// listInfo is the line over a title list: the sort order and the search line or the active filter.
+func (m *Model) listInfo(width int) string {
+	info := styleMuted.Render("сортировка: " + sortTitles[int(m.sortBy)%len(sortTitles)])
+	if m.searching {
+		return row(info, m.input.View(), width-4)
+	}
+	if strings.TrimSpace(m.filter) != "" {
+		return info + styleMuted.Render(" · ") + styleAccent.Render(fit("поиск: "+m.filter, width-40))
+	}
+	return info
+}
+
+// askDelete shows the question over the current list.
+func (m *Model) askDelete(title state.Title, from screen) {
+	m.deleteTarget = title
+	m.deleteFrom = from
+	m.deletePick = 0
+	m.screen = screenDelete
+	m.status = ""
+}
+
+// keyDelete answers the delete question: enter does what the picked line says, esc goes back
+// without touching anything.
+func (m *Model) keyDelete(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "esc":
+		m.screen = m.deleteFrom
+	case "up", "k":
+		if m.deletePick > 0 {
+			m.deletePick--
+		}
+	case "down", "j":
+		if m.deletePick < len(deleteOptions)-1 {
+			m.deletePick++
+		}
+	case "enter":
+		kind := deleteKinds[m.deletePick]
+		target := m.deleteTarget
+		result, err := m.app.Delete(target, kind)
+		m.screen = m.deleteFrom
+		if err != nil {
+			m.err = err
+			m.status = ""
+			return m, nil
+		}
+		m.err = nil
+		m.status = deleteStatus(target, kind, result)
+		// The picker keeps its own reference to the list, and a removed record shortens it: both
+		// lists read the state again and the cursor is pulled back inside what is left.
+		m.pickTitles = m.app.State.Titles
+		m.clampCursor()
+	}
+	return m, nil
+}
+
+// clampCursor keeps the cursor of the current list inside the filtered titles.
+func (m *Model) clampCursor() {
+	last := len(m.viewedTitles()) - 1
+	if last < 0 {
+		last = 0
+	}
+	if m.screen == screenPick {
+		if m.pickCursor > last {
+			m.pickCursor = last
+		}
+		return
+	}
+	if m.titleCursor > last {
+		m.titleCursor = last
+	}
+}
+
+// deleteStatus says what the delete actually did, so a folder that was already moved to the server
+// is not reported as removed.
+func deleteStatus(title state.Title, kind app.DeleteKind, result app.DeleteResult) string {
+	removed := func() bool { return result.FolderGone }
+	switch kind {
+	case app.DeleteFiles:
+		if removed() {
+			return "файлы «" + title.Name + "» удалены"
+		}
+		return "папки «" + title.Name + "» на диске нет"
+	case app.DeleteRecord:
+		if result.RecordGone {
+			return "«" + title.Name + "» убрана из базы"
+		}
+		return "«" + title.Name + "» в базе не было"
+	default:
+		switch {
+		case removed() && result.RecordGone:
+			return "«" + title.Name + "» удалена: файлы, папка и запись в базе"
+		case removed():
+			return "файлы «" + title.Name + "» удалены, в базе её уже не было"
+		case result.RecordGone:
+			return "«" + title.Name + "» убрана из базы, папки на диске не было"
+		default:
+			return "удалять нечего: ни папки, ни записи"
+		}
+	}
 }
 
 // cycleStatus goes auto → finished → ongoing → auto for one title.
@@ -1534,6 +1818,7 @@ func (m *Model) screenTitle() string {
 		screenSync:        "синхронизация",
 		screenPick:        "выбор тайтла",
 		screenUpdate:      "обновление файла",
+		screenDelete:      "удаление",
 	}
 	return names[m.screen]
 }
@@ -1547,7 +1832,7 @@ func (m *Model) footer() string {
 		screenFormat:      "enter скачать · esc к раскладке",
 		screenProgress:    "esc остановить · ctrl+c выйти",
 		screenDone:        "enter к новым главам · esc в меню",
-		screenTitles:      "s статус · esc в меню",
+		screenTitles:      "↑↓ выбор · / поиск · f сортировка · s статус · d удалить · esc в меню",
 		screenCheck:       "enter скачать · r проверить снова · esc в меню",
 		screenUpdate:      "enter дальше · esc к формату",
 		screenSync:        "f починить · esc в меню",
@@ -1555,7 +1840,8 @@ func (m *Model) footer() string {
 		screenCookieInput: "enter сохранить · esc отмена",
 		screenInfo:        "esc в меню",
 		screenAdded:       "enter в меню · скачать: «Скачать тайтл»",
-		screenPick:        "enter выбрать · esc в меню",
+		screenPick:        "↑↓ выбор · enter скачать · / поиск · f сортировка · d удалить · esc в меню",
+		screenDelete:      "↑↓ выбор · enter выполнить · esc назад",
 	}
 	hint := hints[m.screen]
 	if m.err != nil && errors.Is(m.err, source.ErrCredentials) && m.cookieSource() != "" && m.screen != screenCookieInput {
@@ -1605,6 +1891,8 @@ func (m *Model) body(width, height int) string {
 		return m.viewPick(width, height)
 	case screenUpdate:
 		return m.viewUpdate(width, height)
+	case screenDelete:
+		return m.viewDelete(width, height)
 	}
 	return ""
 }
@@ -1820,11 +2108,20 @@ func (m *Model) viewTitles(width, height int) string {
 	head := []string{
 		row(styleMuted.Render("папка"), m.app.Config.OutPath(), width-4),
 		row(styleMuted.Render("state"), m.app.Config.StatePath(), width-4),
-		"",
+		m.listInfo(width),
 	}
 	if len(m.app.State.Titles) == 0 {
 		head = append(head, styleMuted.Render("пока ничего не скачано"))
 		return panel("мои тайтлы", strings.Join(head, "\n"), width, height)
+	}
+	visible := m.viewedTitles()
+	if len(visible) == 0 {
+		head = append(head, styleMuted.Render(fit("ничего не найдено по «"+m.filter+"»", width-6)))
+		return panel("мои тайтлы", strings.Join(head, "\n"), width, height)
+	}
+	cursor := m.titleCursor
+	if cursor > len(visible)-1 {
+		cursor = len(visible) - 1
 	}
 
 	const statusWidth = 26
@@ -1835,11 +2132,11 @@ func (m *Model) viewTitles(width, height int) string {
 	rows := []string{styleMuted.Render(pad("ТАЙТЛ", nameWidth) + pad("ИСТОЧНИК", 12) + pad("ФАЙЛОВ", 8) + pad("ГЛАВ", 6) + "СТАТУС")}
 	capacity := listCount(height, len(head)+1)
 	start := 0
-	if m.titleCursor >= capacity {
-		start = m.titleCursor - capacity + 1
+	if cursor >= capacity {
+		start = cursor - capacity + 1
 	}
-	for i := start; i < len(m.app.State.Titles) && i < start+capacity; i++ {
-		title := m.app.State.Titles[i]
+	for i := start; i < len(visible) && i < start+capacity; i++ {
+		title := visible[i]
 		chapters := 0
 		for _, volume := range title.Volumes {
 			chapters += volume.Chapters
@@ -1849,13 +2146,13 @@ func (m *Model) viewTitles(width, height int) string {
 			pad(fmt.Sprintf("%d", len(title.Volumes)), 8) +
 			pad(fmt.Sprintf("%d", chapters), 6) +
 			fit(check.StatusText(title), statusWidth)
-		if i == m.titleCursor {
+		if i == cursor {
 			line = stylePick.Render(" " + fit(line, width-6) + " ")
 		}
 		rows = append(rows, line)
 	}
-	if len(m.app.State.Titles) > capacity {
-		rows = append(rows, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(m.app.State.Titles)-capacity)))
+	if len(visible) > capacity {
+		rows = append(rows, styleMuted.Render(fmt.Sprintf("… и ещё %d", len(visible)-capacity)))
 	}
 	return panel("мои тайтлы", strings.Join(append(head, rows...), "\n"), width, height)
 }
@@ -1942,6 +2239,31 @@ func (m *Model) viewUpdate(width, height int) string {
 	return panel("обновление файла", strings.Join(lines, "\n"), width, height)
 }
 
+// viewDelete is the delete question: the title on top, three answers under it, the cursor on the
+// first. Enter does what the line says right away, esc leaves everything as it was.
+func (m *Model) viewDelete(width, height int) string {
+	lines := []string{
+		styleAccent.Render(fit(m.deleteTarget.Name, width-6)),
+		styleMuted.Render(fit(m.app.Registry.Label(m.deleteTarget.Source)+" · "+m.deleteTarget.Slug, width-6)),
+		"",
+		fit("удалить «"+m.deleteTarget.Name+"»?", width-6),
+		"",
+	}
+	hints := []string{
+		m.app.DeleteFolder(m.deleteTarget),
+		"запись в state.json, файлы на диске останутся",
+		"папка и запись в state.json",
+	}
+	for i, label := range deleteOptions {
+		line := "  " + label
+		if i == m.deletePick {
+			line = styleAccent.Render("▸") + stylePick.Render(" "+label+" ") + styleMuted.Render("  "+hints[i])
+		}
+		lines = append(lines, line)
+	}
+	return panel("удаление", strings.Join(lines, "\n"), width, height)
+}
+
 func (m *Model) viewAdded(width, height int) string {
 	info := m.added
 	lines := []string{styleAccent.Render(fit(info.Title.Title, width-6))}
@@ -2002,21 +2324,34 @@ func (m *Model) viewFormat(width, height int) string {
 }
 
 func (m *Model) viewPick(width, height int) string {
-	capacity := listCount(height, 2)
-	start := 0
-	if m.pickCursor >= capacity {
-		start = m.pickCursor - capacity + 1
+	visible := m.viewedTitles()
+	lines := []string{m.listInfo(width)}
+	if len(visible) == 0 {
+		message := "пока нечего скачивать: список пуст"
+		if strings.TrimSpace(m.filter) != "" {
+			message = "ничего не найдено по «" + m.filter + "»"
+		}
+		lines = append(lines, styleMuted.Render(fit(message, width-6)))
+		return panel("что скачать?", strings.Join(lines, "\n"), width, height)
 	}
-	lines := []string{}
-	for i := start; i < len(m.pickTitles) && i < start+capacity; i++ {
-		title := m.pickTitles[i]
+	cursor := m.pickCursor
+	if cursor > len(visible)-1 {
+		cursor = len(visible) - 1
+	}
+	capacity := listCount(height, 3)
+	start := 0
+	if cursor >= capacity {
+		start = cursor - capacity + 1
+	}
+	for i := start; i < len(visible) && i < start+capacity; i++ {
+		title := visible[i]
 		line := fit(title.Name, width-34) + " " + styleMuted.Render(m.app.Registry.Label(title.Source))
 		if count := len(title.Volumes); count > 0 {
 			line += styleMuted.Render(fmt.Sprintf("  в базе: %d", count))
 		} else {
 			line += styleMuted.Render("  ещё не качался")
 		}
-		if i == m.pickCursor {
+		if i == cursor {
 			line = stylePick.Render(" " + fit(line, width-6) + " ")
 		}
 		lines = append(lines, line)

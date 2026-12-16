@@ -68,6 +68,7 @@ func TestScreensFitTheTerminal(t *testing.T) {
 	model.startedAt = time.Now().Add(-time.Minute)
 	model.logLines = []string{"12:00:00 старт: 3 файлов, 12 глав", "12:00:01 [INFO] Том 2: сборка, глав 4"}
 	model.pickTitles = model.app.State.Titles
+	model.deleteTarget = state.Title{Name: "Начало после конца", Source: "ranobelib", Slug: "14841--beginning-after-the-end-novel"}
 	model.updates = []string{app.UpdateAppend, app.UpdateRebuild}
 	model.reports = []check.Report{
 		{Title: state.Title{Name: "С новым"}, New: volumesFixture()[0:1]},
@@ -79,7 +80,7 @@ func TestScreensFitTheTerminal(t *testing.T) {
 	screens := []screen{
 		screenMenu, screenVolumes, screenProgress, screenDone, screenTitles,
 		screenCheck, screenCookies, screenInfo, screenAdded, screenLayout,
-		screenFormat, screenSync, screenPick, screenURL, screenUpdate,
+		screenFormat, screenSync, screenPick, screenURL, screenUpdate, screenDelete,
 	}
 	for _, size := range [][2]int{{40, 12}, {80, 24}, {100, 32}, {160, 48}} {
 		model.width, model.height = size[0], size[1]
@@ -301,6 +302,8 @@ func keyOf(name string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEnter}
 	case "esc":
 		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "delete":
+		return tea.KeyMsg{Type: tea.KeyDelete}
 	}
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
 }
@@ -410,5 +413,188 @@ func TestTitlesKeyMarksATitleFinished(t *testing.T) {
 	title = model.app.State.Find(model.src.Name(), "1--x")
 	if title.Ended != nil {
 		t.Fatalf("the third press did not hand the decision back to the site: %+v", title.Ended)
+	}
+}
+
+// threeTitles builds a model with three tracked titles: two of one source, one of another, and
+// only the third has a file on the disk.
+func threeTitles(t *testing.T) *Model {
+	t.Helper()
+	model := testModel(t)
+	model.app.State.Titles = []state.Title{
+		{Source: "ranobelib", Slug: "1--yabloko", Name: "Яблоко", Volumes: []state.Volume{}},
+		{Source: "ranobehub", Slug: "2--arbuz", Name: "арбуз", Volumes: []state.Volume{}},
+		{Source: "ranobelib", Slug: "3--banan", Name: "Банан", Volumes: []state.Volume{{Label: "1", Chapters: 2, File: "Том 01.epub"}}},
+	}
+	folder := filepath.Join(model.app.Config.OutPath(), pipeline.SafeName("Банан"))
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "Том 01.epub"), []byte("epub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	model.pickTitles = model.app.State.Titles
+	return model
+}
+
+func namesOf(titles []state.Title) []string {
+	out := make([]string, 0, len(titles))
+	for _, title := range titles {
+		out = append(out, title.Name)
+	}
+	return out
+}
+
+// "/" filters a title list by a piece of the name, and the filter works the same in both lists:
+// "мои тайтлы" and the download picker.
+func TestSearchFiltersBothTitleLists(t *testing.T) {
+	for _, screen := range []screen{screenTitles, screenPick} {
+		model := threeTitles(t)
+		model.screen = screen
+
+		model.handleKey(keyOf("/"))
+		if !model.searching {
+			t.Fatalf("screen %d: / did not open the search line", screen)
+		}
+		for _, r := range "арб" {
+			model.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		}
+		visible := namesOf(model.viewedTitles())
+		if len(visible) != 1 || visible[0] != "арбуз" {
+			t.Fatalf("screen %d: filter left %v, want only арбуз", screen, visible)
+		}
+		model.width, model.height = 100, 32
+		if frame := ansi.Strip(model.View()); !strings.Contains(frame, "арб") || !strings.Contains(frame, "сортировка: имя") {
+			t.Fatalf("screen %d: the frame does not show the search being typed:\n%s", screen, frame)
+		}
+
+		// Enter keeps the filter, esc on the list drops it, the second esc leaves the list.
+		model.handleKey(keyOf("enter"))
+		if model.searching || len(model.viewedTitles()) != 1 {
+			t.Fatalf("screen %d: enter lost the filter", screen)
+		}
+		if frame := ansi.Strip(model.View()); !strings.Contains(frame, "поиск: арб") {
+			t.Fatalf("screen %d: the frame does not show the kept filter:\n%s", screen, frame)
+		}
+		model.handleKey(keyOf("esc"))
+		if len(model.viewedTitles()) != 3 || model.screen != screen {
+			t.Fatalf("screen %d: esc did not clear the filter in place (screen %d, %d titles)", screen, model.screen, len(model.viewedTitles()))
+		}
+		model.handleKey(keyOf("esc"))
+		if model.screen != screenMenu {
+			t.Fatalf("screen %d: the second esc left to %d, want the menu", screen, model.screen)
+		}
+	}
+}
+
+// f cycles the order: имя → источник → с файлами. "С файлами" looks at the disk, not at the record:
+// the title without a local file goes below the one whose epub is really there.
+func TestSortKeyCyclesTheOrder(t *testing.T) {
+	model := threeTitles(t)
+	model.screen = screenTitles
+
+	if got := namesOf(model.viewedTitles()); got[0] != "арбуз" || got[1] != "Банан" || got[2] != "Яблоко" {
+		t.Fatalf("by name = %v", got)
+	}
+	model.handleKey(keyOf("f"))
+	if model.sortBy != sortBySource {
+		t.Fatalf("first f gave sort %d, want the source", model.sortBy)
+	}
+	got := namesOf(model.viewedTitles())
+	// ranobehub < ranobelib; inside ranobelib it is the name order again.
+	if got[0] != "арбуз" || got[1] != "Банан" || got[2] != "Яблоко" {
+		t.Fatalf("by source = %v", got)
+	}
+	// Make the source order differ from the name order, so the test cannot pass by accident.
+	model.app.State.Titles[0].Source = "ranobehub"
+	model.app.State.Titles[1].Source = "ranobelib"
+	got = namesOf(model.viewedTitles())
+	if got[0] != "Яблоко" || got[1] != "арбуз" || got[2] != "Банан" {
+		t.Fatalf("by source = %v, want Яблоко, арбуз, Банан", got)
+	}
+
+	model.handleKey(keyOf("f"))
+	if model.sortBy != sortByLocal {
+		t.Fatalf("second f gave sort %d, want local files first", model.sortBy)
+	}
+	got = namesOf(model.viewedTitles())
+	if got[0] != "Банан" {
+		t.Fatalf("by local files = %v, want Банан first", got)
+	}
+	model.width, model.height = 100, 32
+	if frame := ansi.Strip(model.View()); !strings.Contains(frame, "сортировка: с файлами") {
+		t.Fatalf("the frame does not show the order:\n%s", frame)
+	}
+
+	model.handleKey(keyOf("f"))
+	if model.sortBy != sortByName {
+		t.Fatalf("third f gave sort %d, want the name again", model.sortBy)
+	}
+}
+
+// d and Delete open the question over the list; enter does what the picked line says, and the
+// cursor lands inside the list that is left.
+func TestDeleteKeyRemovesFromBothLists(t *testing.T) {
+	model := threeTitles(t)
+	model.screen = screenTitles
+	for i, title := range model.viewedTitles() {
+		if title.Name == "Банан" {
+			model.titleCursor = i
+		}
+	}
+	if got := model.viewedTitles()[model.titleCursor].Name; got != "Банан" {
+		t.Fatalf("the cursor is on %q, want Банан", got)
+	}
+
+	model.handleKey(keyOf("d"))
+	if model.screen != screenDelete {
+		t.Fatalf("d left to screen %d, want the delete question", model.screen)
+	}
+	model.width, model.height = 100, 32
+	frame := ansi.Strip(model.View())
+	for _, want := range []string{"удаление", "только локальные файлы и папку", "только из базы (state.json)", "и локально, и из базы"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("no %q in the question:\n%s", want, frame)
+		}
+	}
+
+	// First line: files only, the record stays.
+	model.handleKey(keyOf("enter"))
+	if model.screen != screenTitles {
+		t.Fatalf("after the answer the screen is %d, want the titles", model.screen)
+	}
+	folder := filepath.Join(model.app.Config.OutPath(), pipeline.SafeName("Банан"))
+	if _, err := os.Stat(folder); err == nil {
+		t.Fatalf("folder %s is still there", folder)
+	}
+	if model.app.State.Find("ranobelib", "3--banan") == nil {
+		t.Fatal("the record is gone, want it kept after deleting files only")
+	}
+
+	// The picker asks the same question, and "both" drops folder and record.
+	model.screen = screenPick
+	for i, title := range model.viewedTitles() {
+		if title.Name == "арбуз" {
+			model.pickCursor = i
+		}
+	}
+	model.handleKey(keyOf("delete"))
+	if model.screen != screenDelete {
+		t.Fatalf("Delete left to screen %d, want the question", model.screen)
+	}
+	model.handleKey(keyOf("j"))
+	model.handleKey(keyOf("j"))
+	model.handleKey(keyOf("enter"))
+	if model.screen != screenPick {
+		t.Fatalf("after the answer the screen is %d, want the picker", model.screen)
+	}
+	if model.app.State.Find("ranobehub", "2--arbuz") != nil {
+		t.Fatal("the record is still in the state after deleting both")
+	}
+	if len(model.pickTitles) != 2 {
+		t.Fatalf("the picker still holds %d titles, want 2", len(model.pickTitles))
+	}
+	if model.pickCursor > len(model.viewedTitles())-1 {
+		t.Fatalf("the cursor %d is outside the %d titles left", model.pickCursor, len(model.viewedTitles()))
 	}
 }
